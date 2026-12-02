@@ -476,7 +476,7 @@ async function cloudNote(client: Client): Promise<string> {
     await writeClientDoc(client)
     return ''
   } catch {
-    return `${client.name} is saved on this device, but the clients collection did not answer. Nothing is lost: it goes in as soon as the connection is back.`
+    return `\n Cloud error: clients collection is down, please check the connection. \n Note: Nothing is lost`
   }
 }
 

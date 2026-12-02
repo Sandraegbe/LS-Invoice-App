@@ -16,7 +16,8 @@ import {
 } from '../data/clients'
 import { listInvoices, useInvoicesVersion, type Invoice } from '../data/invoices'
 import { lookupSheetClients, type SheetClient } from '../data/clientLookup'
-import { clientsWebhookConfigured } from '../lib/env'
+import { sendClientToSheet, type SheetClientDraft } from '../data/clientSheet'
+import { clientsUpdateConfigured, clientsWebhookConfigured } from '../lib/env'
 import { can } from '../data/users'
 import { ALL_OFFICES, NO_SUB_ACCOUNT, officeOfRecord, selectedOffice } from '../data/offices'
 import type { SignedInUser } from '../data/auth'
@@ -27,6 +28,41 @@ interface ClientsPanelProps {
   /** PHASE 31, ITEM 2: an invoice on a client's card opens that invoice. */
   onOpenInvoice?: (id: string) => void
 }
+
+/**
+ * The Add-a-client form's fields, named after the business's Google Sheet. Name and phone are the
+ * two that matter most — phone is the client's identity there, the number a row is added or
+ * updated by — and the rest are what the sheet keeps about a person.
+ */
+type ClientExtra = {
+  email: string
+  location: string
+  gender: string
+  socialHandle: string
+  preferredChannel: string
+  heardAbout: string
+  customerType: string
+  customerStatus: string
+  frequentServices: string
+  notes: string
+}
+
+const EMPTY_EXTRA: ClientExtra = {
+  email: '',
+  location: '',
+  gender: '',
+  socialHandle: '',
+  preferredChannel: '',
+  heardAbout: '',
+  customerType: '',
+  customerStatus: '',
+  frequentServices: '',
+  notes: '',
+}
+
+/** The two classifications the sheet keeps, offered as the choices it uses. */
+const CUSTOMER_TYPES = ['New Client', 'Returning Client', 'Repeat Client']
+const CUSTOMER_STATUSES = ['Active Customer', 'Inactive Customer']
 
 /**
  * Clients and Items: who the business works for, and what of theirs is still in
@@ -47,6 +83,10 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
   const [address, setAddress] = useState('')
+  /** The rest of the sheet's fields, typed on the Add-a-client form. */
+  const [extra, setExtra] = useState<ClientExtra>(EMPTY_EXTRA)
+  /** What happened to the last client added, shown right beside the form's Save button. */
+  const [addFeedback, setAddFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
 
   const [clients, setClients] = useState<Client[]>([])
   /** 'loading' until the clients collection has answered once, so the list is never a guess. */
@@ -92,6 +132,11 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
 
   function refresh() {
     setTick((value) => value + 1)
+  }
+
+  /** One setter for every extra field the Add-a-client form keeps. */
+  function setField(key: keyof ClientExtra, value: string) {
+    setExtra((current) => ({ ...current, [key]: value }))
   }
 
   // The list is read from the clients collection, never from the Drive: a Drive that is
@@ -186,17 +231,57 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
   async function addClient() {
     setError(null)
     setNotice(null)
+    setAddFeedback(null)
+    // Everything typed, captured before the form is cleared — it is what goes to the sheet too.
+    const typed: SheetClientDraft = { name, phone, address, ...extra }
     try {
-      const saved = await saveClient({ name, phone, address }, { email: user.email, orgId: user.orgId })
+      const saved = await saveClient(
+        {
+          name,
+          phone,
+          email: extra.email,
+          address,
+          gender: extra.gender,
+          heardAbout: extra.heardAbout,
+          socialHandle: extra.socialHandle,
+          notes: extra.notes,
+        },
+        { email: user.email, orgId: user.orgId },
+      )
       setName('')
       setPhone('')
       setAddress('')
+      setExtra(EMPTY_EXTRA)
       setOpenId(saved.client.id)
-      if (saved.cloudError) setError(saved.cloudError)
-      else setNotice(`${saved.client.name} is on the list.`)
+      // The client is saved here first, so the box is a success the moment it is. When the sheet
+      // answers, its own words are shown exactly as they came back — that is the confirmation that
+      // the client was really written. A sheet that refuses, or a cloud that has not answered yet,
+      // says so in the same place.
+      let kind: 'ok' | 'error' = 'ok'
+      let reply = `${saved.client.name} has been added.`
+      if (clientsUpdateConfigured()) {
+        const write = await sendClientToSheet({
+          ...typed,
+          name: saved.client.name,
+          phone: saved.client.phone,
+          email: saved.client.email,
+          address: saved.client.address,
+        })
+        if (write.ok) {
+          if (write.message) reply = write.message
+        } else {
+          reply = `${saved.client.name} has been added. ${write.error}`
+          kind = 'error'
+        }
+      }
+      if (saved.cloudError) reply = `${reply} ${saved.cloudError}`
+      setAddFeedback({ kind, text: reply })
       refresh()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'The client could not be saved.')
+      setAddFeedback({
+        kind: 'error',
+        text: cause instanceof Error ? cause.message : 'The client could not be saved.',
+      })
     }
   }
 
@@ -224,12 +309,14 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
             setName('')
             setPhone('')
             setAddress('')
+            setExtra(EMPTY_EXTRA)
           }}
           onStartNew={async () => {
             await clientDraft.discard()
             setName('')
             setPhone('')
             setAddress('')
+            setExtra(EMPTY_EXTRA)
           }}
         />
       ) : null}
@@ -243,7 +330,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
             <input className="admin-input" value={name} onChange={(event) => setName(event.target.value)} />
           </label>
           <label className="block">
-            <span className="admin-label">Phone</span>
+            <span className="admin-label">Phone (the identifier)</span>
             <input
               className="admin-input"
               inputMode="tel"
@@ -251,6 +338,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
               onChange={(event) => setPhone(event.target.value)}
             />
             <span className="mt-1 block text-[12px] leading-4 text-muted">
+              The number the sheet matches on: a client is added, or an existing row updated, by it.
               Include the country code so WhatsApp can reach the client.
             </span>
             {phoneProblem(phone) ? (
@@ -262,8 +350,117 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
             ) : null}
           </label>
           <label className="block">
-            <span className="admin-label">Address (optional)</span>
+            <span className="admin-label">Email (optional)</span>
+            <input
+              className="admin-input"
+              inputMode="email"
+              value={extra.email}
+              onChange={(event) => setField('email', event.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="admin-label">Home address (optional)</span>
             <input className="admin-input" value={address} onChange={(event) => setAddress(event.target.value)} />
+          </label>
+          <label className="block">
+            <span className="admin-label">Location (optional)</span>
+            <input
+              className="admin-input"
+              value={extra.location}
+              onChange={(event) => setField('location', event.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="admin-label">Gender (optional)</span>
+            <select
+              className="admin-input"
+              value={extra.gender}
+              onChange={(event) => setField('gender', event.target.value)}
+            >
+              <option value="">Not said</option>
+              {GENDERS.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="admin-label">Social media handle (optional)</span>
+            <input
+              className="admin-input"
+              value={extra.socialHandle}
+              onChange={(event) => setField('socialHandle', event.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="admin-label">Preferred contact channel (optional)</span>
+            <input
+              className="admin-input"
+              value={extra.preferredChannel}
+              onChange={(event) => setField('preferredChannel', event.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="admin-label">How they heard about us (optional)</span>
+            <select
+              className="admin-input"
+              value={extra.heardAbout}
+              onChange={(event) => setField('heardAbout', event.target.value)}
+            >
+              <option value="">Not said</option>
+              {HEARD_ABOUT.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="admin-label">Customer type (optional)</span>
+            <select
+              className="admin-input"
+              value={extra.customerType}
+              onChange={(event) => setField('customerType', event.target.value)}
+            >
+              <option value="">Not said</option>
+              {CUSTOMER_TYPES.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="admin-label">Customer status (optional)</span>
+            <select
+              className="admin-input"
+              value={extra.customerStatus}
+              onChange={(event) => setField('customerStatus', event.target.value)}
+            >
+              <option value="">Not said</option>
+              {CUSTOMER_STATUSES.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="admin-label">Frequent services (optional)</span>
+            <input
+              className="admin-input"
+              value={extra.frequentServices}
+              onChange={(event) => setField('frequentServices', event.target.value)}
+            />
+          </label>
+          <label className="block">
+            <span className="admin-label">Notes (optional)</span>
+            <input
+              className="admin-input"
+              value={extra.notes}
+              onChange={(event) => setField('notes', event.target.value)}
+            />
           </label>
           <div className="mt-1 flex flex-wrap gap-2">
             <button type="button" className="btn-dark justify-center" onClick={addClient}>
@@ -275,18 +472,31 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
               type="button"
               className="btn-line admin-small"
               onClick={() => {
-                if (!name.trim() && !phone.trim() && !address.trim()) return
+                if (!name.trim() && !phone.trim() && !address.trim() && !extra.email.trim()) return
                 const sure = window.confirm('Discard this new client? What has been typed will not be kept.')
                 if (!sure) return
                 setName('')
                 setPhone('')
                 setAddress('')
+                setExtra(EMPTY_EXTRA)
+                setAddFeedback(null)
                 void clientDraft.discard()
               }}
             >
               Discard
             </button>
           </div>
+          {addFeedback ? (
+            <p
+              className={`mt-2 rounded-[6px] border px-3 py-2 text-[13px] leading-5 text-ink ${
+                addFeedback.kind === 'ok'
+                  ? 'border-success bg-success/10'
+                  : 'border-danger bg-danger-wash'
+              }`}
+            >
+              {addFeedback.text}
+            </p>
+          ) : null}
         </div>
       </div>
 

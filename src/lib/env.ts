@@ -72,6 +72,35 @@ export function clientsWebhookConfigured(): boolean {
 }
 
 /**
+ * The client UPDATE webhook: a second n8n workflow (Webhook node → Google Sheets "Append or
+ * update row") that writes a client into the same sheet the lookup reads. It is asked with a POST
+ * whose body is one JSON object keyed by the sheet's own column names (NAME, PHONE NUMBER, …), and
+ * the row is matched — added or updated — by PHONE NUMBER, so the number is the client's identity
+ * on the sheet. Found in n8n → the workflow → the Webhook node → its "Production URL".
+ */
+export const clientsUpdateWebhookUrl: string = value('VITE_CLIENTS_UPDATE_WEBHOOK_URL').replace(/\/+$/, '')
+
+/** True once the update webhook's address is filled in; until then adding a client stays local. */
+export function clientsUpdateConfigured(): boolean {
+  return clientsUpdateWebhookUrl !== ''
+}
+
+/**
+ * The client PAYMENTS webhook: a third n8n workflow (Webhook node → Google Sheets "Append or
+ * update row") that brings a client's money up to date when a payment is recorded. It is asked
+ * with a POST whose body is one JSON object keyed by the sheet's own column names — NAME, PHONE
+ * NUMBER, EMAIL ADDRESS, TOTAL AMOUNT SPENT, OUTSTANDING BALANCE — and the row is matched by
+ * PHONE NUMBER. Money is sent in Naira, as numbers. Found in n8n → the workflow → the Webhook
+ * node → its "Production URL". Leave empty to keep payments off the sheet.
+ */
+export const clientsPaymentsWebhookUrl: string = value('VITE_CLIENTS_PAYMENTS_WEBHOOK_URL').replace(/\/+$/, '')
+
+/** True once the payments webhook's address is filled in; until then recording a payment stays local. */
+export function clientsPaymentsConfigured(): boolean {
+  return clientsPaymentsWebhookUrl !== ''
+}
+
+/**
  * The app's own public address: the person's live Firebase Hosting site. It is written here so the
  * app can name it in a message even when the page was opened from somewhere else (a downloaded
  * copy on a file:// page, for instance, which Google refuses to answer at all).
