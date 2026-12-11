@@ -17,6 +17,7 @@
 import type { Invoice } from './invoices'
 import { listInvoices } from './invoices'
 import { enqueueText, listJobs } from './sync'
+import { formatNaira } from '../lib/format'
 
 /** Exactly the ten fields, in the order the person wrote them. */
 export interface PickupRecord {
@@ -30,6 +31,9 @@ export interface PickupRecord {
   releasedBy: string
   feedback: string
   createdAt: string
+  /** Only when something was still owed at handover: the amount, and what the handover box said. */
+  unpaidBalance?: string
+  handoverNote?: string
 }
 
 function two(value: number): string {
@@ -104,6 +108,12 @@ export function pickupRecordOf(invoice: Invoice, createdAt = new Date().toISOStr
     releasedBy: clean(signature.releasedBy ?? '', 120),
     feedback: clean(signature.feedback ?? '', 500),
     createdAt,
+    ...((invoice.balanceKobo || 0) > 0
+      ? {
+          unpaidBalance: formatNaira(invoice.balanceKobo),
+          handoverNote: clean(signature.balanceNote ?? '', 60) || 'Nothing ticked',
+        }
+      : {}),
   }
 }
 

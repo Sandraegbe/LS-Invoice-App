@@ -18,6 +18,8 @@ export interface InvoiceCardLine {
   rateKobo: number
   amountKobo: number
   notPaid: boolean
+  /** Express lines say so, with their days; Standard lines say nothing. */
+  express?: string
 }
 
 export interface InvoiceCardProps {
@@ -31,8 +33,12 @@ export interface InvoiceCardProps {
   paid?: boolean
   /** false renders the unfilled template: same card, every value a dotted space. */
   filled?: boolean
-  /** the stamp the invoice view puts on; left off in the list */
-  stamp?: 'PAID' | 'PART PAID' | null
+  /** the stamp the invoice view puts on; left off in the list. Always the word "PAID". */
+  stamp?: 'PAID' | null
+  /** The form's preview: no invoice number is shown before the invoice is saved. */
+  hideNumber?: boolean
+  /** The Please note, shown under the lines. */
+  note?: string
 }
 
 const TEMPLATE_LINES = 3
@@ -53,6 +59,8 @@ export function InvoiceCard({
   totalKobo = 0,
   filled = true,
   stamp = null,
+  hideNumber = false,
+  note,
 }: InvoiceCardProps) {
   const rows = filled && lines.length > 0 ? lines.slice(0, 4) : []
   const blanks = Math.max(0, TEMPLATE_LINES - rows.length)
@@ -67,10 +75,12 @@ export function InvoiceCard({
           <p className="inv-card__label">Invoice</p>
         </div>
         <div className="inv-card__meta">
-          <p>
-            <span className="inv-card__key">No</span>
-            {number ? number : <Dot>LSI-0000</Dot>}
-          </p>
+          {hideNumber ? null : (
+            <p>
+              <span className="inv-card__key">No</span>
+              {number ? number : <Dot>LSI-0000</Dot>}
+            </p>
+          )}
           <p>
             <span className="inv-card__key">Date</span>
             {date ? formatDateDDMMYYYY(date) : <Dot>DD-MM-YYYY</Dot>}
@@ -106,6 +116,7 @@ export function InvoiceCard({
               <td>{line.serial || '—'}</td>
               <td>
                 {line.service || line.item}
+                {line.express ? <span className="inv-table__flag">{line.express}</span> : null}
                 {line.notPaid ? <span className="inv-table__flag">not paid</span> : null}
               </td>
               <td className="inv-table__num">{line.quantity}</td>
@@ -136,7 +147,7 @@ export function InvoiceCard({
       </table>
 
       <footer className="inv-card__foot">
-        <p className="inv-card__note">{filled ? null : 'Every line is a serial-numbered item.'}</p>
+        <p className="inv-card__note">{filled ? note || null : 'Every line is a serial-numbered item.'}</p>
         <p className="inv-card__total">
           <span className="inv-card__key">Total</span>
           {filled ? formatNaira(totalKobo) : <Dot>₦0.00</Dot>}

@@ -18,7 +18,9 @@ import { InviteLinkBox } from './InviteLinkBox'
 // PHASE 51, ITEM 2 — the people waiting for access, shown above the invite form on this screen.
 import { WaitingForAccess } from './AccessPanels'
 import { Icon } from './Icon'
+import { SearchBox } from './SearchBox'
 import { DraftCard } from './DraftCard'
+import { Fold } from './Fold'
 import { PHONE_MESSAGE, isEmail, phoneList, phoneProblem } from '../lib/format'
 import { can, PERMISSION_KEYS, PERMISSION_LABELS, type Role, type Permissions } from '../data/users'
 import {
@@ -37,6 +39,7 @@ import {
   setNextNumber,
   setOfficeActive,
   setOfficeOf,
+  saveOfficeNow,
   setOfficeSection,
   loadOffices,
   subscribeOffices,
@@ -127,13 +130,12 @@ function SectionToggles({
     }
     setOfficeSection(office.id, key, next, { email: actor.email ?? '', orgId: actor.orgId ?? office.orgId })
     onChanged()
+    // Saved to the database at once, so every device that works in this sub account hears of it.
+    void saveOfficeNow(office.id, actor.orgId ?? office.orgId)
   }
   return (
     <div className="mt-4 rounded-lg border border-ink/10 bg-ink/[0.02] p-3">
       <p className="text-[13px] font-semibold text-ink">Sections this sub account can see</p>
-      <p className="mt-1 text-[12px] leading-5 text-body">
-        Every change is saved straight away and applies to everyone who signs in to {office.name || 'this sub account'}.
-      </p>
       <ul className="mt-3 grid gap-2 sm:grid-cols-2">
         {SECTION_KEYS.map((key) => (
           <li key={key} className="flex items-center justify-between gap-3 rounded-md bg-white px-3 py-2">
@@ -157,17 +159,15 @@ function SectionToggles({
           </li>
         ))}
       </ul>
-      <p className="mt-3 text-[12px] leading-5 text-body">
-        The first eight start on. The rest start off, because they are your own view of the business — Reports shows a
-        sub account's logins only that sub account's figures, and switching Admin, Admins and ownership, Sub accounts or
-        Organization profile on tells them what that means before it happens.
-      </p>
     </div>
   )
 }
 
 export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
   const [offices, setOffices] = useState(() => listOffices())
+  /** ITEM 8: the Sub accounts search, in memory and never reset by a read or a save. (Named
+   *  officeFind because `findOffice` is already the data function that looks an office up.) */
+  const [officeFind, setOfficeFind] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
   const [form, setForm] = useState<OfficeInput>(EMPTY)
   const [mine, setMine] = useState(() => officeOf(user.email))
@@ -185,13 +185,14 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
   /** Phase 20, item 3: which sub account is being deleted, and the name typed to confirm it. */
   const [deleting, setDeleting] = useState<string | null>(null)
   const [typedName, setTypedName] = useState('')
+  /** The sub account whose details are open in the list. */
+  const [openOffice, setOpenOffice] = useState('')
+  const [officesOpen, setOfficesOpen] = useState(false)
 
   const allowed = can(user, 'manageStaff')
   const owner = isOwnerEmail(user.email)
   const invoices = listInvoices()
   const assignments = officeAssignments()
-  /** Phase 20, item 2: what is still waiting for a sub account, by kind, counted once for the screen. */
-  const unscoped = countRecords('')
 
   /**
    * UNFINISHED WORK, KEPT ON THIS DEVICE (this task). An office being added or changed is kept as
@@ -623,6 +624,39 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
     }
   }
 
+  /**
+   * ITEM 8 — what the Sub accounts list shows once the search box has had its say. It matches the
+   * name, the code and the address lines a person would use to tell two offices apart.
+   *
+   * The order is the same one every list in the app uses: the most recently created sub account
+   * first, so the one just added is at the top where it is looked for. `listOffices` keeps its own
+   * order (switched-on first) for the office switcher, so nothing else changes.
+   */
+  const officeNeedle = officeFind.trim().toLowerCase()
+  const newestFirst = [...offices].sort((a, b) => {
+    const left = Date.parse(a.createdAt || '')
+    const right = Date.parse(b.createdAt || '')
+    if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return right - left
+    if (Number.isFinite(left) && !Number.isFinite(right)) return -1
+    if (!Number.isFinite(left) && Number.isFinite(right)) return 1
+    return a.name.localeCompare(b.name)
+  })
+  const shownOffices = officeNeedle
+    ? newestFirst.filter((office) =>
+        [
+          office.name,
+          office.prefix,
+          office.email,
+          office.phones ?? '',
+          office.address,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+          .includes(officeNeedle),
+      )
+    : newestFirst
+
   if (!allowed) {
     return (
       <div className="flex flex-col gap-3">
@@ -631,9 +665,6 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
         </button>
         <section className="app-card">
           <h2 className="text-[16px] font-semibold text-ink">Sub accounts</h2>
-          <p className="mt-1 text-[14px] leading-6 text-body">
-            Only an admin keeps the sub accounts. Ask the admin which one you work in.
-          </p>
         </section>
       </div>
     )
@@ -668,57 +699,78 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
       ) : null}
 
       <section className="app-card">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[16px] font-semibold text-ink">Sub accounts</h2>
-          <span className="tag">{offices.length}</span>
+        <button
+          type="button"
+          className="flex w-full items-center justify-between gap-2 text-left"
+          aria-expanded={officesOpen}
+          onClick={() => setOfficesOpen(!officesOpen)}
+        >
+          <span className="flex items-center gap-2">
+            <h2 className="text-[16px] font-semibold text-ink">Sub accounts</h2>
+            <span className="tag">{offices.length}</span>
+          </span>
+          <span className="text-[12px] text-muted">{officesOpen ? 'Close' : 'Open'}</span>
+        </button>
+
+        {officesOpen ? (
+        <div>
+        {/* ITEM 8 — the Sub accounts search: under the title, above the list, full width. */}
+        <div className="mt-3">
+          <SearchBox
+            value={officeFind}
+            onChange={setOfficeFind}
+            placeholder="Search sub accounts"
+            count={officeFind.trim() ? shownOffices.length : undefined}
+          />
         </div>
-        <p className="mt-1 text-[13px] leading-5 text-muted">
-          Each sub account prints its own address, phone numbers, email, website and bank details on the invoices
-          raised there, and keeps its own clients, services and invoice numbers. Leave bank details empty and the
-          Organization profile&rsquo;s are used instead.
-        </p>
 
         {offices.length === 0 ? (
           <p className="mt-3 text-[14px] leading-6 text-body">
-            No offices yet — every invoice uses the Organization profile. Add the first one below.
+            No sub accounts yet.
           </p>
+        ) : shownOffices.length === 0 ? (
+          <p className="mt-3 text-[14px] leading-6 text-body">No match</p>
         ) : (
           <ul className="mt-3 flex flex-col gap-3">
-            {offices.map((office) => {
+            {shownOffices.map((office) => {
               const used = usedBy(office)
               const staffHere = Object.entries(assignments).filter(([, id]) => id === office.id).length
               const usage = officeUsage(office.id)
               const held = usage.counts
               return (
                 <li className="admin-person" key={office.id}>
-                  <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    className="flex w-full items-start justify-between gap-2 text-left"
+                    aria-expanded={openOffice === office.id}
+                    onClick={() => setOpenOffice(openOffice === office.id ? '' : office.id)}
+                  >
                     <div className="min-w-0">
                       <p className="truncate text-[14px] font-semibold text-ink">{office.name}</p>
-                      <p className="mt-0.5 text-[11px] text-muted">
-                        {office.address || 'No address — the profile’s is used'}
-                        {office.phones ? ` · ${office.phones}` : ''}
-                      </p>
+                      <p className="mt-0.5 truncate text-[11px] text-muted">{office.address || 'No address'}</p>
                     </div>
-                    <span className="tag shrink-0">{office.active ? 'Open' : 'Deactivated'}</span>
-                  </div>
+                    <span className="shrink-0 text-[12px] text-muted">{openOffice === office.id ? 'Close' : 'Open'}</span>
+                  </button>
+                  {openOffice === office.id ? (
+                  <>
 
                   <p className="mt-1 text-[12px] leading-5 text-body">
                     {office.email || '—'} · {office.website || '—'}
                     <br />
                     {office.bankName
                       ? `${office.bankName} · ${office.bankAccountName} · ${office.bankAccountNumber}`
-                      : 'No bank details — the profile’s are used'}
+                      : 'No bank details'}
                   </p>
                   <p className="mt-1 text-[11px] text-muted">
                     {used.length === 0
-                      ? 'No invoice has used this sub account yet.'
-                      : `${used.length} invoice${used.length === 1 ? '' : 's'} here: ${used.slice(0, 3).join(', ')}${used.length > 3 ? '…' : ''}`}
+                      ? 'No invoices yet'
+                      : `${used.length} invoice${used.length === 1 ? '' : 's'}: ${used.slice(0, 3).join(', ')}${used.length > 3 ? '…' : ''}`}
                     {staffHere > 0 ? ` · ${staffHere} person${staffHere === 1 ? '' : 's'}` : ''}
                   </p>
                   <p className="mt-1 text-[11px] text-muted">
                     {office.prefix
-                      ? `Numbers read ${office.prefix}-${new Date().getFullYear()}-0001. Next: ${nextNumberOf(office.id)}.`
-                      : 'No invoice prefix yet — existing numbers stay as they are.'}
+                      ? `${office.prefix}-${new Date().getFullYear()}-0001 · Next: ${nextNumberOf(office.id)}`
+                      : 'No invoice prefix'}
                   </p>
 
                   <div className="mt-2 flex flex-wrap gap-2">
@@ -769,11 +821,6 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
                     ) : null}
                   </div>
 
-                  {owner && !usage.canDelete ? (
-                    <p className="mt-1 text-[11px] leading-5 text-muted">
-                      It cannot be deleted yet: {usage.why}
-                    </p>
-                  ) : null}
 
                   {owner && moving === office.id ? (
                     <div className="mt-2 rounded-md border border-line p-2">
@@ -823,9 +870,7 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
                   {owner && deleting === office.id ? (
                     <div className="mt-2 rounded-md border border-line p-2">
                       <p className="text-[12px] leading-5 text-body">
-                        Type <strong className="text-ink">{office.name}</strong> to confirm. Deleting a sub account
-                        deletes no invoice, no client and no file in Google Drive — it only removes this empty name
-                        from the list.
+                        Type <strong className="text-ink">{office.name}</strong> to confirm.
                       </p>
                       <input
                         className="admin-input mt-2"
@@ -859,17 +904,16 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
 
                   {/* Phase 24, item 1: the eight switches for this sub account. */}
                   <SectionToggles office={office} actor={{ email: user.email, orgId: user.orgId }} onChanged={refresh} />
+                  </>
+                  ) : null}
                 </li>
               )
             })}
           </ul>
         )}
 
-        {owner && unscoped.total > 0 ? (
-          <p className="mt-3 text-[12px] leading-5 text-muted">
-            Waiting for a sub account: {countSentence(unscoped)}. &ldquo;Move in existing data&rdquo; gives them the sub
-            account above it, and only that.
-          </p>
+
+        </div>
         ) : null}
 
         {error ? <p className="form-error mt-3">{error}</p> : null}
@@ -878,7 +922,9 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
 
       {/* PHASE 51, ITEMS 2 AND 5 — who is waiting for access, straight above the invite form, so
           the invite list and the waiting list are read together. Admin-level views only. */}
-      <WaitingForAccess user={{ email: user.email, orgId: user.orgId }} />
+      <Fold title="Waiting for access">
+        <WaitingForAccess user={{ email: user.email, orgId: user.orgId }} />
+      </Fold>
 
       {/* PHASE 46, ITEMS 2 AND 3 — INVITE.
           One form for both kinds of person: a sub user of a chosen office, or an admin with no
@@ -886,16 +932,12 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
           invite shape the app already writes — so no rule changes and nothing new in the database.
           Under it, every invite this business has sent, with its office, its state, and Revoke or
           Re-enable. Only the admin-level views ever reach this screen. */}
+      <Fold title="Invite">
       <section className="app-card">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-[16px] font-semibold text-ink">Invite</h2>
           <span className="tag">{invites.length}</span>
         </div>
-        <p className="mt-1 text-[13px] leading-5 text-muted">
-          Type the address, choose the office they work in — or Admin for someone who is to help run the business with
-          no office of their own — and tick what they may do. Nothing is sent by email: they sign in with this exact
-          address and the invite is waiting for them.
-        </p>
 
         <label className="admin-label mt-3" htmlFor="invite-new-email">
           Email address
@@ -1017,24 +1059,15 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
               ))}
             </ul>
           )}
-          <p className="mt-2 text-[11px] leading-5 text-muted">
-            Revoking closes the invite; it deletes nothing. The person, their name and their permission ticks stay on
-            file.
-          </p>
         </div>
       </section>
+      </Fold>
 
       {owner && justCreated && findOffice(justCreated) ? (
         <section className="app-card">
           <h2 className="text-[16px] font-semibold text-ink">Move in existing data</h2>
           <p className="mt-1 text-[13px] leading-5 text-body">
-            {countRecords('').total === 0
-              ? `${findOffice(justCreated)?.name} is ready. Every record already has a sub account, so there is nothing to move.`
-              : `${findOffice(justCreated)?.name} is ready. These still have no sub account: ${countSentence(countRecords(''))}. Give them to ${findOffice(justCreated)?.name}?`}
-          </p>
-          <p className="mt-1 text-[11px] leading-5 text-muted">
-            Only the sub account is filled in. No invoice number, total, date, signature or file changes, nothing is
-            deleted, and it can be run again safely.
+            {countRecords('').total === 0 ? 'Nothing to move.' : countSentence(countRecords(''))}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <button
@@ -1063,6 +1096,7 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
         </section>
       ) : null}
 
+      <Fold title="Create sub account" forceOpen={Boolean(editing)}>
       <section className="app-card">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-[16px] font-semibold text-ink">
@@ -1186,9 +1220,6 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
             value={form.bankAccountNumber}
             onChange={(event) => setForm({ ...form, bankAccountNumber: event.target.value })}
           />
-          <p className="mt-1 text-[11px] leading-5 text-muted">
-            Leave these empty and the Organization profile&rsquo;s bank details print instead.
-          </p>
         </fieldset>
 
         <div className="mt-3 flex flex-wrap gap-2">
@@ -1203,20 +1234,12 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
           ) : null}
         </div>
 
-        {editing === null ? (
-          <p className="mt-2 text-[11px] leading-5 text-muted">
-            Pick Edit on a sub account above, or Create sub account, to write here.
-          </p>
-        ) : null}
       </section>
+      </Fold>
 
       {inviteFor ? (
         <section className="app-card">
           <h2 className="text-[16px] font-semibold text-ink">Invite the first login</h2>
-          <p className="mt-1 text-[13px] leading-5 text-muted">
-            {findOffice(inviteFor)?.name ?? 'This sub account'} is created with its own empty services and its own
-            invoice counter. Add the person who works there; they see only this sub account.
-          </p>
           <label className="admin-label mt-3" htmlFor="office-invite-email">
             Email address
           </label>
@@ -1241,12 +1264,9 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
         </section>
       ) : null}
 
+      <Fold title="Your sub account">
       <section className="app-card">
         <h2 className="text-[16px] font-semibold text-ink">Your sub account</h2>
-        <p className="mt-1 text-[13px] leading-5 text-muted">
-          Every account works in exactly one sub account, and an admin can change it at any time. A new invoice is printed
-          with the sub account it was raised in.
-        </p>
         <label className="admin-label mt-3" htmlFor="my-office">
           {user.email}
         </label>
@@ -1263,10 +1283,8 @@ export function OfficesPanel({ user, onBack }: OfficesPanelProps) {
             </option>
           ))}
         </select>
-        <p className="mt-1 text-[11px] leading-5 text-muted">
-          Staff get theirs from you on the Admin screen, and cannot change it themselves.
-        </p>
       </section>
+      </Fold>
     </div>
   )
 }

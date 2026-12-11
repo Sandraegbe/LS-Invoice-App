@@ -30,8 +30,10 @@
  * Every figure comes from Firestore (see data/reports.ts). Nothing is written back from it, here or
  * there; the only thing this screen writes is the admin's own layout, and only when they say so.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useDraft, useScrollMemory } from '../lib/drafts'
+import { SearchBox } from './SearchBox'
+import { Fold } from './Fold'
 import type { SignedInUser } from '../data/auth'
 import { insideSubAccount, sectionVisible } from '../data/offices'
 import { isOwnerEmail } from '../data/ownership'
@@ -56,6 +58,7 @@ import {
   type ReportView,
 } from '../data/reports'
 import { buildReportPdf } from '../lib/pdf'
+import { pickedReport, subscribeReportPick } from '../lib/reportPick'
 import {
   DASH_ORDER,
   EMPTY_AVAILABLE,
@@ -87,7 +90,12 @@ function NotYours() {
 /** A button that looks like the rest of the app: dark when it is the chosen one. */
 function Choice({ label, active, onPick }: { label: string; active: boolean; onPick: () => void }) {
   return (
-    <button type="button" className={active ? 'btn-dark' : 'btn-line'} onClick={onPick} aria-pressed={active}>
+    <button
+      type="button"
+      className={`${active ? 'btn-dark' : 'btn-line'} admin-small`}
+      onClick={onPick}
+      aria-pressed={active}
+    >
       {label}
     </button>
   )
@@ -122,6 +130,8 @@ export function ReportsPanel({ user }: { user: SignedInUser }) {
 function ReportsBody({ user }: { user: SignedInUser }) {
   const [result, setResult] = useState<ReportsResult | null>(null)
   const [reading, setReading] = useState(true)
+  /** ITEM 6: the grid is blanked once, on the first read, and never again while the screen is open. */
+  const reportsLoaded = useRef(false)
   const [dashboard, setDashboard] = useState<Dashboard>('executive')
   const [filters, setFilters] = useState<ReportFilters>(NO_FILTERS)
   const [notice, setNotice] = useState<string | null>(null)
@@ -132,9 +142,32 @@ function ReportsBody({ user }: { user: SignedInUser }) {
   const [available, setAvailable] = useState<Available>(EMPTY_AVAILABLE)
   const [layout, setLayout] = useState<ReportLayout>(() => defaultLayout(EMPTY_AVAILABLE))
   const [savedKey, setSavedKey] = useState('')
-  const [layoutNotice, setLayoutNotice] = useState<string | null>(null)
+  const [, setLayoutNotice] = useState<string | null>(null)
   const [layoutBusy, setLayoutBusy] = useState(false)
   const [arranging, setArranging] = useState(false)
+  /** The side-list entry last pressed, drawn black. */
+  const [jump, setJump] = useState('')
+  /** The one report the side menu asked for, or '' when the whole dashboard is shown. */
+  const [only, setOnly] = useState('')
+
+  // The side menu's report names choose the report straight away, on arriving and while here.
+  useEffect(() => {
+    const take = () => {
+      // "dashboard:report" shows that one report, "all" or a bare dashboard shows the whole dashboard.
+      const [wantedDash, wantedSection = ''] = pickedReport().split(':')
+      const found = DASHBOARDS.find((choice) => choice.id === wantedDash)
+      if (found) {
+        setDashboard(found.id)
+        setOnly(wantedSection)
+        setNotice(null)
+      } else if (wantedDash === 'all') {
+        setOnly('')
+        setNotice(null)
+      }
+    }
+    take()
+    return subscribeReportPick(take)
+  }, [])
   const [addChoice, setAddChoice] = useState('')
 
   /**
@@ -155,7 +188,8 @@ function ReportsBody({ user }: { user: SignedInUser }) {
   useScrollMemory(user.email, 'reports', view.loaded && !reading)
 
   const read = useCallback(async () => {
-    setReading(true)
+    // ITEM 6: the reports grid is only blanked on the first read; a later refresh updates in place.
+    if (!reportsLoaded.current) setReading(true)
     setLayoutNotice(null)
     const next = await loadReports(user.orgId)
     setResult(next)
@@ -170,6 +204,7 @@ function ReportsBody({ user }: { user: SignedInUser }) {
       if (!kept.ok) setLayoutNotice(kept.reason ?? 'The saved layout could not be read, so the default arrangement is shown.')
       else if (kept.raw === undefined) setLayoutNotice('No layout has been saved for you yet, so every widget is in its own place.')
     }
+    reportsLoaded.current = true
     setReading(false)
   }, [user.orgId])
 
@@ -193,9 +228,36 @@ function ReportsBody({ user }: { user: SignedInUser }) {
   const allSections = useMemo(() => {
     const lists: Record<Dashboard, ReportSection[]> = { executive: [], financial: [], clients: [], levels: [] }
     if (!data) return lists
-    for (const id of DASH_ORDER) lists[id] = sectionsFor(id, data, filters)
+    /* The month-against-month figures are read as of the last day of the chosen period, so picking
+       a month or a date range makes the Executive Overview speak about that period. */
+    const anchor = filters.to ? new Date(`${filters.to}T12:00:00`) : new Date()
+    for (const id of DASH_ORDER) lists[id] = sectionsFor(id, data, filters, Number.isNaN(anchor.getTime()) ? new Date() : anchor)
     return lists
   }, [data, filters])
+
+  /** Month and year pickers: they set the date range, and typing a date range clears them. */
+  const [monthPick, setMonthPick] = useState('')
+  const [yearPick, setYearPick] = useState('')
+  const yearOptions = useMemo(() => {
+    const years = new Set<string>([String(new Date().getFullYear())])
+    if (data) for (const invoice of data.invoices) if (invoice.day) years.add(invoice.day.slice(0, 4))
+    return [...years].sort().reverse()
+  }, [data])
+  const pickPeriod = (month: string, year: string) => {
+    setMonthPick(month)
+    setYearPick(year)
+    if (!month && !year) {
+      setFilters({ ...filters, from: '', to: '' })
+      return
+    }
+    const useYear = year || String(new Date().getFullYear())
+    if (!month) {
+      setFilters({ ...filters, from: `${useYear}-01-01`, to: `${useYear}-12-31` })
+      return
+    }
+    const last = new Date(Number(useYear), Number(month), 0).getDate()
+    setFilters({ ...filters, from: `${useYear}-${month}-01`, to: `${useYear}-${month}-${String(last).padStart(2, '0')}` })
+  }
 
   const widgets: DashboardLayout = layout[dashboard]
 
@@ -241,6 +303,17 @@ function ReportsBody({ user }: { user: SignedInUser }) {
   /** The three view buttons above the dashboard: they set every widget of it at once. */
   const setEveryView = (view: ReportView) => editDashboard(widgets.map((widget) => ({ ...widget, view })))
 
+  // The side menu's single report is drawn even if it was taken off this admin's own layout.
+  const shownWidgets: ReportWidget[] = only
+    ? [
+        widgets.find((widget) => widget.dashboard === dashboard && widget.section === only) ?? {
+          dashboard,
+          section: only,
+          view: 'table',
+          size: 'full',
+        },
+      ]
+    : widgets
   const everyWidgetIs = (view: ReportView) => widgets.length > 0 && widgets.every((widget) => widget.view === view)
 
   const addOptions = useMemo(() => {
@@ -288,13 +361,7 @@ function ReportsBody({ user }: { user: SignedInUser }) {
 
   const unsaved = JSON.stringify(layout) !== savedKey
 
-  const layoutLine = layoutBusy
-    ? 'Saving…'
-    : unsaved
-      ? 'This arrangement is not saved yet.'
-      : savedKey
-        ? 'This arrangement is saved against your account.'
-        : 'The default arrangement is showing.'
+  const layoutLine = layoutBusy ? 'Saving…' : unsaved ? 'Not saved yet' : undefined
 
   const exportCsv = () => {
     if (!data) return
@@ -336,97 +403,141 @@ function ReportsBody({ user }: { user: SignedInUser }) {
   return (
     <section className="grid gap-3">
       {/* ---- who is looking, and what this section is ---- */}
-      <section className="app-card">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <h2 className="text-[17px] font-semibold text-ink">Reports</h2>
-            <p className="mt-1 text-[12.5px] leading-5 text-muted">
-              {isOwnerEmail(user.email) ? 'Owner' : 'Admin'} · monthly financial reports and client performance, read from
-              Firestore.
-            </p>
-          </div>
-          <button type="button" className="btn-line" onClick={() => void read()} disabled={reading}>
-            {reading ? 'Reading…' : 'Refresh'}
-          </button>
-        </div>
-      </section>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[12px] text-muted">{isOwnerEmail(user.email) ? 'Owner' : 'Admin'}</span>
+        <button type="button" className="btn-line admin-small" onClick={() => void read()} disabled={reading}>
+          {reading ? 'Reading…' : 'Refresh'}
+        </button>
+      </div>
 
       {/* ---- the three filters ---- */}
-      <section className="app-card">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label className="admin-label" htmlFor="report-from">
-              From
-            </label>
+      {/* ITEM 8 — Reports' search box, at the top of the content above the filters and the
+          tables. It narrows the invoices every figure and table is built from. */}
+      <SearchBox
+        value={filters.text ?? ''}
+        onChange={(next) => setFilters({ ...filters, text: next })}
+        placeholder="Search reports"
+      />
+      <p className="text-[12px] text-muted">{subtitle || 'All dates · All staff · All payment methods'}</p>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div>
+          <span className="admin-label">Month and year</span>
+          <div className="mt-1 grid grid-cols-2 gap-2">
+            <select
+              aria-label="Month"
+              className="admin-input"
+              value={monthPick}
+              onChange={(event) => pickPeriod(event.target.value, yearPick)}
+            >
+              <option value="">Any month</option>
+              {['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'].map(
+                (name, at) => (
+                  <option key={name} value={String(at + 1).padStart(2, '0')}>
+                    {name}
+                  </option>
+                ),
+              )}
+            </select>
+            <select
+              aria-label="Year"
+              className="admin-input"
+              value={yearPick}
+              onChange={(event) => pickPeriod(monthPick, event.target.value)}
+            >
+              <option value="">Any year</option>
+              {yearOptions.map((year) => (
+                <option key={year} value={year}>
+                  {year}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div>
+          <span className="admin-label">Date range</span>
+          <div className="mt-1 grid grid-cols-2 gap-2">
             <input
               id="report-from"
+              aria-label="From"
               className="admin-input"
               type="date"
               value={filters.from}
-              onChange={(event) => setFilters({ ...filters, from: event.target.value })}
+              onChange={(event) => {
+                setMonthPick('')
+                setYearPick('')
+                setFilters({ ...filters, from: event.target.value })
+              }}
             />
-          </div>
-          <div>
-            <label className="admin-label" htmlFor="report-to">
-              To
-            </label>
             <input
               id="report-to"
+              aria-label="To"
               className="admin-input"
               type="date"
               value={filters.to}
-              onChange={(event) => setFilters({ ...filters, to: event.target.value })}
+              onChange={(event) => {
+                setMonthPick('')
+                setYearPick('')
+                setFilters({ ...filters, to: event.target.value })
+              }}
             />
           </div>
-          <div>
-            <label className="admin-label" htmlFor="report-staff">
-              Staff member
-            </label>
-            <select
-              id="report-staff"
-              className="admin-input"
-              value={filters.staff}
-              onChange={(event) => setFilters({ ...filters, staff: event.target.value })}
-            >
-              <option value="">Everybody</option>
-              {staffOptions.map((person) => (
-                <option key={person.email} value={person.email}>
-                  {person.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="admin-label" htmlFor="report-method">
-              Payment method
-            </label>
-            <select
-              id="report-method"
-              className="admin-input"
-              value={filters.method}
-              onChange={(event) =>
-                setFilters({ ...filters, method: event.target.value === '' ? '' : (event.target.value as ReportFilters['method']) })
-              }
-            >
-              <option value="">Every method</option>
-              {PAYMENT_METHODS.map((method) => (
-                <option key={method.id} value={method.id}>
-                  {method.label}
-                </option>
-              ))}
-            </select>
-          </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button type="button" className="btn-line" onClick={() => setFilters(NO_FILTERS)} disabled={!filtersActive(filters)}>
-            Clear the filters
-          </button>
-          <span className="text-[12px] text-muted">{subtitle || 'All dates · All staff · All payment methods'}</span>
+        <div>
+          <label className="admin-label" htmlFor="report-staff">
+            Staff member
+          </label>
+          <select
+            id="report-staff"
+            className="admin-input mt-1"
+            value={filters.staff}
+            onChange={(event) => setFilters({ ...filters, staff: event.target.value })}
+          >
+            <option value="">Everybody</option>
+            {staffOptions.map((person) => (
+              <option key={person.email} value={person.email}>
+                {person.name}
+              </option>
+            ))}
+          </select>
         </div>
-      </section>
+        <div>
+          <label className="admin-label" htmlFor="report-method">
+            Payment method
+          </label>
+          <select
+            id="report-method"
+            className="admin-input mt-1"
+            value={filters.method}
+            onChange={(event) =>
+              setFilters({ ...filters, method: event.target.value === '' ? '' : (event.target.value as ReportFilters['method']) })
+            }
+          >
+            <option value="">Every method</option>
+            {PAYMENT_METHODS.map((method) => (
+              <option key={method.id} value={method.id}>
+                {method.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      <div>
+        <button
+          type="button"
+          className="btn-line admin-small"
+          onClick={() => {
+            setMonthPick('')
+            setYearPick('')
+            setFilters(NO_FILTERS)
+          }}
+          disabled={!filtersActive(filters)}
+        >
+          Clear the filters
+        </button>
+      </div>
 
       {/* ---- the three dashboards, how each widget is drawn, and the three exports ---- */}
-      <section className="app-card">
+      <div className="flex flex-col gap-2">
         <div className="flex flex-wrap gap-2">
           {DASHBOARDS.map((choice) => (
             <Choice
@@ -435,13 +546,13 @@ function ReportsBody({ user }: { user: SignedInUser }) {
               active={dashboard === choice.id}
               onPick={() => {
                 setDashboard(choice.id)
+                setOnly('')
                 setNotice(null)
                 setAddChoice('')
               }}
             />
           ))}
         </div>
-        <p className="mt-2 text-[12.5px] leading-5 text-muted">{labelBlurb(dashboard)}</p>
         {dashboard === 'levels' && data ? (
           <p className="mt-1 text-[12px] font-medium text-ink">
             {levelsRead === '0'
@@ -461,32 +572,34 @@ function ReportsBody({ user }: { user: SignedInUser }) {
             ))}
           </div>
           <div className="flex flex-wrap gap-2">
-            <button type="button" className="btn-line" onClick={() => void exportPdf()} disabled={!data}>
+            <button type="button" className="btn-line admin-small" onClick={() => void exportPdf()} disabled={!data}>
               PDF
             </button>
-            <button type="button" className="btn-line" onClick={exportExcel} disabled={!data}>
+            <button type="button" className="btn-line admin-small" onClick={exportExcel} disabled={!data}>
               Excel
             </button>
-            <button type="button" className="btn-line" onClick={exportCsv} disabled={!data}>
+            <button type="button" className="btn-line admin-small" onClick={exportCsv} disabled={!data}>
               CSV
             </button>
           </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button type="button" className="btn-line" onClick={() => setArranging(!arranging)} disabled={!data}>
+        <div className="mt-3">
+        <Fold title="Arrange and save layout" hint={layoutLine} keepMounted>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-line admin-small" onClick={() => setArranging(!arranging)} disabled={!data}>
             {arranging ? 'Done arranging' : 'Arrange'}
           </button>
-          <button type="button" className="btn-dark" onClick={() => void keep()} disabled={!data || layoutBusy || !unsaved}>
+          <button type="button" className="btn-dark admin-small" onClick={() => void keep()} disabled={!data || layoutBusy || !unsaved}>
             {layoutBusy ? 'Saving…' : 'Save layout'}
           </button>
-          <button type="button" className="btn-line" onClick={reset} disabled={!data || layoutBusy}>
+          <button type="button" className="btn-line admin-small" onClick={reset} disabled={!data || layoutBusy}>
             Reset to default
           </button>
-          <span className="text-[12px] text-muted">{layoutLine}</span>
+        </div>
+        </Fold>
         </div>
         {notice ? <p className="mt-2 text-[12px] text-muted">{notice}</p> : null}
-        {layoutNotice ? <p className="mt-2 text-[12px] text-muted">{layoutNotice}</p> : null}
-      </section>
+      </div>
 
       {/* ---- arranging this dashboard: order, width, how each is drawn, and what is on it ---- */}
       {data && arranging ? (
@@ -622,53 +735,74 @@ function ReportsBody({ user }: { user: SignedInUser }) {
               </p>
             </section>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
-              {widgets.map((widget) => {
-                const section = sectionOf(widget)
-                if (!section) return null
-                return (
-                  <section
-                    key={widgetKey(widget)}
-                    className={widget.size === 'full' ? 'app-card sm:col-span-2' : 'app-card'}
-                  >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="text-[14px] font-semibold text-ink">{section.heading}</h3>
+            <div className={only ? 'grid gap-3' : 'grid gap-3 sm:grid-cols-[180px_1fr]'}>
+              {only ? (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] text-muted">One report</span>
+                  <button type="button" className="btn-line admin-small" onClick={() => setOnly('')}>
+                    Show the whole dashboard
+                  </button>
+                </div>
+              ) : (
+              <nav aria-label="Report sections" className="flex flex-row flex-wrap gap-1 sm:sticky sm:top-2 sm:flex-col sm:self-start">
+                {widgets.map((widget) => {
+                  const section = sectionOf(widget)
+                  if (!section) return null
+                  const key = widgetKey(widget)
+                  const on = jump === key
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className="rounded-md border border-line bg-white px-3 py-2 text-left text-[13px] font-semibold"
+                      style={on ? { background: '#000', color: '#fff', borderColor: '#000' } : undefined}
+                      onClick={() => {
+                        setJump(key)
+                        document.getElementById(`report-${key}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                      }}
+                    >
+                      {section.heading}
+                    </button>
+                  )
+                })}
+              </nav>
+              )}
+              <div className="flex flex-col gap-4">
+                {shownWidgets.map((widget) => {
+                  const section = sectionOf(widget)
+                  if (!section) return null
+                  const key = widgetKey(widget)
+                  return (
+                    <section key={key} id={`report-${key}`} className="scroll-mt-4 border-t border-line pt-3">
+                      <h3 className="text-[15px] font-semibold text-ink">{section.heading}</h3>
                       {widget.dashboard === dashboard ? null : (
-                        <span className="text-[11px] text-muted">{labelOf(widget.dashboard)}</span>
+                        <span className="block text-[11px] text-muted">{labelOf(widget.dashboard)}</span>
                       )}
-                    </div>
-                    <div className="mt-2">
-                      {widget.view === 'charts' ? (
-                        <SectionChart section={section} />
-                      ) : widget.view === 'cards' ? (
-                        <SectionCards section={section} />
-                      ) : (
-                        <SectionTable section={section} />
-                      )}
-                    </div>
-                    {section.note ? <p className="mt-2 text-[11.5px] leading-5 text-muted">{section.note}</p> : null}
-                  </section>
-                )
-              })}
+                      <div className="mt-2">
+                        {widget.view === 'charts' ? (
+                          <SectionChart section={section} />
+                        ) : widget.view === 'cards' ? (
+                          <SectionCards section={section} />
+                        ) : (
+                          <SectionTable section={section} />
+                        )}
+                      </div>
+                      {section.note ? <p className="mt-2 text-[11.5px] leading-5 text-muted">{section.note}</p> : null}
+                    </section>
+                  )
+                })}
+              </div>
             </div>
           )}
         </>
       ) : null}
 
-      <p className="px-1 text-[11.5px] leading-5 text-muted">
-        Read from Firestore only, and written nowhere. Reports never asks for a decision and never shows a reminder, a
-        pop-up, a pending list or a pickup list.
-      </p>
     </section>
   )
 }
 
 function labelOf(dashboard: Dashboard): string {
   return DASHBOARDS.find((choice) => choice.id === dashboard)?.label ?? 'Reports'
-}
-
-function labelBlurb(dashboard: Dashboard): string {
-  return DASHBOARDS.find((choice) => choice.id === dashboard)?.blurb ?? ''
 }
 
 /**

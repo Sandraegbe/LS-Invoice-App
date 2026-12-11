@@ -25,12 +25,12 @@ import { listJobs, releaseInvoiceImages, runSync } from './sync'
 import { readSettings } from './settings'
 import { queuePaidInvoicePdf, queuePayment, queuePickupDateChanged } from './records'
 import { writeAudit } from './audit'
+import { createPaymentCheck } from './paymentChecks'
 import { nowIso } from '../lib/id'
 import {
   changePickupDate,
   confirmPayment,
   findInvoice,
-  isOwnerSigned,
   sendBlockers,
   setDriveError,
   setDriveSyncStatus,
@@ -116,9 +116,26 @@ export async function afterPayment(
     }
     return { notes, pdfQueued }
   }
+  // The client's copy for the Drive goes only once the owner or an admin has confirmed the payment,
+  // which is what switches the PAID stamp on. WhatsApp is not held back by this: an office may send
+  // the signed invoice itself as soon as a payment is recorded.
+  if (after.stampOn !== true) {
+    if (payment) notes.push('The client copy for the Drive waits until the owner or an admin confirms the payment.')
+    return { notes, pdfQueued }
+  }
+  // An invoice the office has already sent to the client on WhatsApp is never made again for the
+  // Drive: the client has it, so no copy is generated or queued.
+  if (after.sentAt) {
+    if (payment) notes.push('This invoice was already sent to the client on WhatsApp, so no Drive copy was made.')
+    return { notes, pdfQueued }
+  }
   // A copy already queued for this invoice makes this one a newer copy of the same invoice, and it
   // carries the date and the time it was made in its name. The earlier copies are never touched.
   const again = hasClientCopy(after)
+  // A signature saved or the PAID stamp switched on never makes a second copy: whatever is already
+  // in the Drive stays as it is, and the stamp then shows on the app's own copy only. A copy that
+  // has not been made yet is made with the stamp already on it, by the payment that completes it.
+  if (again && !payment) return { notes, pdfQueued }
 
   try {
     const paidLines: PdfLine[] = after.lines
@@ -169,6 +186,10 @@ export async function afterPayment(
         discountKobo: after.discountKobo,
         discountReason: after.discountReason,
         demurrageKobo: after.demurrageKobo,
+        // ITEM 4 — the Express fee belongs on the client's copy too. It was dropped here, so a client
+        // holding an Express invoice saw a total that included the fee with no line explaining it.
+        expressKobo: after.expressAmountKobo,
+        expressDays: after.expressDays,
         totalKobo: after.totalKobo,
         paidKobo: after.paidKobo,
         balanceKobo: after.balanceKobo,
@@ -180,15 +201,8 @@ export async function afterPayment(
       // The signature TEXT travels with the proof of payment: the name typed when the items were
       // collected. The drawing is never passed, so it stays out of Incoming Invoices for good.
       signatureName: (after.pickupSignature?.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
-      // PHASE 49, ITEM 3: the letterhead's own authorized signature, read here as the file is made,
-      // and only while the invoice is paid — an unpaid or part-paid one prints the name alone.
-      // THIS TASK, ITEM 3: the owner's own signature, when one is saved on the invoice, is the
-      // signature the client gets — on screen, in print and in this PDF alike.
-      signatureImage: isOwnerSigned(after)
-        ? (after.ownerSignature?.dataUrl ?? '')
-        : after.status === 'paid'
-          ? letterheadNow.signatureDataUrl
-          : '',
+      // ITEM 3: the invoice's own signature is the only signature a client copy can carry.
+      signatureImage: after.ownerSignature?.dataUrl ?? '',
       signatoryName: letterheadNow.signatoryName,
       // PHASE 33, ITEM 3: the copy kept for Incoming Invoices carries the stamp exactly when the
       // invoice's Paid switch is on.
@@ -316,6 +330,8 @@ export async function recordPaymentOnInvoice(
     detail: `Payment of ${formatNaira(details.amountKobo)} recorded — ${details.statusWord}.`,
   })
   const handoff = await afterPayment(before, after, { email: actor.email, name: actor.name }, last, details.statusWord)
+  // One question for the owner and the admins: is this payment confirmed? It never holds up the save.
+  await createPaymentCheck(after, last, actor.email)
   if (movement) await queuePickupDateChanged(movement.before, after, { email: actor.email, name: actor.name })
   // A Drive step that failed is kept on the invoice, so it is seen rather than hidden.
   const failed = handoff.notes.filter((note) => /could not/i.test(note))

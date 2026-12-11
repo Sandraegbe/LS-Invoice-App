@@ -1,11 +1,13 @@
 import { useEffect, useRef } from 'react'
 
 /**
+ * 0 means never: nobody is signed out for being idle. Set a number of minutes to turn it back on.
+ *
  * The inactivity timeout: after this many minutes with no touch, key, wheel or
  * pointer movement the person is signed out. It is a plain timer on the device,
  * not a Firestore rule, because a rule cannot know whether someone walked away.
  */
-export const IDLE_MINUTES = 30
+export const IDLE_MINUTES = 0
 export const IDLE_MS = IDLE_MINUTES * 60 * 1000
 
 const ACTIVITY: (keyof WindowEventMap)[] = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove']
@@ -21,7 +23,7 @@ export function useIdleTimeout(onIdle: () => void, enabled = true, ms: number = 
   saved.current = onIdle
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || ms <= 0) return
 
     let timer: number | undefined
     let lastMove = 0

@@ -23,6 +23,38 @@ export interface Person {
   permissions: Permissions
   orgId: string
   disabled: boolean
+  /**
+   * ITEM 15 — when this person was taken off the list, and by whom. Set instead of deleting them:
+   * their document, their history and every audit line that names them stay exactly where they are.
+   * Nothing is ever removed from the database, and "Enable" clears both fields again.
+   */
+  removedAt?: string
+  removedBy?: string
+  /**
+   * When this person's document was made, as an ISO string: the order every list of people uses.
+   * Written at first sign-in (`toDocument`), so an older document may have none and sorts last.
+   */
+  createdAt?: string
+}
+
+/** One timestamp in milliseconds, whichever shape it arrives in: ISO string, epoch, or Firebase's. */
+function whenMillis(value: unknown): number {
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0
+  const stamp = value as { seconds?: unknown; toMillis?: unknown } | null
+  if (stamp && typeof stamp.toMillis === 'function') {
+    try {
+      const millis = (stamp.toMillis as () => number)()
+      return Number.isFinite(millis) ? millis : 0
+    } catch {
+      return 0
+    }
+  }
+  if (stamp && typeof stamp.seconds === 'number') return stamp.seconds * 1000
+  return 0
 }
 
 const STORE_KEY = 'ls-invoice.people'
@@ -56,6 +88,9 @@ function toPerson(uid: string, data: Record<string, unknown>): Person {
     permissions: normalisePermissions(data.permissions, role),
     orgId: String(data.orgId ?? ''),
     disabled: data.disabled === true,
+    removedAt: data.removedAt ? String(data.removedAt) : undefined,
+    removedBy: data.removedBy ? String(data.removedBy) : undefined,
+    createdAt: whenMillis(data.createdAt) > 0 ? new Date(whenMillis(data.createdAt)).toISOString() : undefined,
   }
 }
 
@@ -73,11 +108,23 @@ export async function listPeople(orgId: string): Promise<Person[]> {
   }
 }
 
+/**
+ * The order every list of people uses: the newest person first.
+ *
+ * ITEM 15 also lives here: anyone carrying `removedAt` has been taken off the list, so they are left
+ * out of every list in the app at once — the Admin screen, the ownership handover, the staff names —
+ * while their document stays in the database. One filter, one rule, no screen forgetting it.
+ */
 function sortPeople(people: Person[]): Person[] {
-  return [...people].sort((a, b) => {
-    if (a.role !== b.role) return a.role === 'admin' ? -1 : 1
-    return a.email.localeCompare(b.email)
-  })
+  return people
+    .filter((person) => !person.removedAt)
+    .sort((a, b) => {
+      const left = whenMillis(a.createdAt)
+      const right = whenMillis(b.createdAt)
+      // Newest first; a document that never recorded a creation time goes to the end, by address.
+      if (left !== right) return right - left
+      return a.email.localeCompare(b.email)
+    })
 }
 
 /** The person's own row, read by address — used to find the uid when handing over ownership. */
@@ -136,6 +183,30 @@ export async function listPeopleStrict(orgId: string): Promise<Person[]> {
   return sortPeople(found.docs.map((doc) => toPerson(doc.id, doc.data() as Record<string, unknown>)))
 }
 
+/**
+ * ITEM 18 — THE PEOPLE OF THIS BUSINESS, LIVE.
+ *
+ * The same rows listPeopleStrict returns, re-sent whenever a `users` document changes, so a person who
+ * signs in with their invite appears in the admin's list, and a tick another admin changes shows up,
+ * without a refresh. Returns the stop function; a refusal goes to onError.
+ */
+export async function watchPeopleStrict(
+  orgId: string,
+  onChange: (people: Person[]) => void,
+  onError?: (cause: unknown) => void,
+): Promise<() => void> {
+  const db = await firestoreDb()
+  if (!db) return () => undefined
+  const { collection, onSnapshot, query, where } = await import('firebase/firestore')
+  return onSnapshot(
+    query(collection(db, 'users'), where('orgId', '==', orgId)),
+    (snapshot) => {
+      onChange(sortPeople(snapshot.docs.map((entry) => toPerson(entry.id, entry.data() as Record<string, unknown>))))
+    },
+    (cause) => onError?.(cause),
+  )
+}
+
 /** Their five ticks (and the sixth, always false for staff), written and waited for. */
 export async function setPersonPermissions(uid: string, permissions: Permissions): Promise<void> {
   const db = await firestoreDb()
@@ -148,25 +219,63 @@ export async function setPersonPermissions(uid: string, permissions: Permissions
   await updateDoc(doc(db, 'users', uid), { permissions, updatedAt: serverTimestamp() })
 }
 
-/** Switch one account off, or back on. A switched-off person may sign in but writes nothing. */
+/**
+ * Switch one account off, or back on. A switched-off person may sign in but writes nothing.
+ *
+ * ITEM 15 — switching one back on also clears the "taken off the list" mark, so an account that was
+ * removed can be brought back with the one switch beside it rather than by editing the database.
+ */
 export async function setPersonDisabled(uid: string, disabled: boolean): Promise<void> {
   const db = await firestoreDb()
   if (!db) {
     const people = readLocal()
-    writeLocal(people.map((person) => (person.uid === uid ? { ...person, disabled } : person)))
+    writeLocal(
+      people.map((person) =>
+        person.uid === uid
+          ? disabled
+            ? { ...person, disabled }
+            : { ...person, disabled, removedAt: undefined, removedBy: undefined }
+          : person,
+      ),
+    )
     return
   }
-  const { doc, updateDoc, serverTimestamp } = await import('firebase/firestore')
-  await updateDoc(doc(db, 'users', uid), { disabled, updatedAt: serverTimestamp() })
+  const { deleteField, doc, updateDoc, serverTimestamp } = await import('firebase/firestore')
+  await updateDoc(
+    doc(db, 'users', uid),
+    disabled
+      ? { disabled, updatedAt: serverTimestamp() }
+      : { disabled, removedAt: deleteField(), removedBy: deleteField(), updatedAt: serverTimestamp() },
+  )
 }
 
-/** Take one person out of the business: their own document goes, so they can sign in but not work. */
-export async function removePerson(uid: string): Promise<void> {
+/**
+ * ITEM 15 — "REMOVE" TAKES THE PERSON OFF THE LIST; IT NEVER DELETES THEM.
+ *
+ * Their own document stays exactly where it is, and three fields change: the account is switched off,
+ * and the day and the person who took them off the list are written beside it. Nothing is deleted —
+ * the person's history, the audits that name them and the invoices they raised all still point at a
+ * document that exists. The list skips anyone carrying `removedAt`, and "Enable" beside them brings
+ * them back (see setPersonEnabled, which clears the mark).
+ */
+export async function removePerson(uid: string, by = ''): Promise<void> {
   const db = await firestoreDb()
   if (!db) {
-    writeLocal(readLocal().filter((person) => person.uid !== uid))
+    const people = readLocal()
+    writeLocal(
+      people.map((person) =>
+        person.uid === uid
+          ? { ...person, disabled: true, removedAt: new Date().toISOString(), removedBy: by }
+          : person,
+      ),
+    )
     return
   }
-  const { deleteDoc, doc } = await import('firebase/firestore')
-  await deleteDoc(doc(db, 'users', uid))
+  const { doc, serverTimestamp, updateDoc } = await import('firebase/firestore')
+  await updateDoc(doc(db, 'users', uid), {
+    disabled: true,
+    removedAt: serverTimestamp(),
+    removedBy: by,
+    updatedAt: serverTimestamp(),
+  })
 }

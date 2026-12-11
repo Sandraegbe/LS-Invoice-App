@@ -1,16 +1,27 @@
+import { sentState } from '../data/sentState'
 import { useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { InvoiceCard } from './InvoiceCard'
 import { PaymentCard, dmyFromField, emptyPaymentEntry, extraKoboOf, extraProblem, nairaToKobo, paymentMismatch, paymentProblem, todayField, type PaymentEntry } from './PaymentCard'
 import { DriveStatusFor } from './DriveStatusFor'
 import { PhotosBox } from './PhotosBox'
-import { InvoiceFiles, invoicePdfBlob } from './InvoiceFiles'
+import { Fold } from './Fold'
+import { createTreatCheck } from '../data/paymentChecks'
+import { SendInvoiceDialog, draftWords } from './SendInvoiceDialog'
+import { InvoiceFiles, invoicePdfBlob, noteForInvoice } from './InvoiceFiles'
 import { formatDateDDMMYYYY, formatNaira } from '../lib/format'
+// THIS TASK, ITEM 6 — inside a sub account the chooser loses its Email button, and the WhatsApp
+// message names that sub account.
 import { PAYMENT_STATUSES, queuePickupDateChanged } from '../data/records'
 import { writeAudit } from '../data/audit'
 import { recordPaymentOnInvoice, afterSignatureChange } from '../data/handoff'
 import { subscribeSync } from '../data/sync'
 import {
+  answerTreatUnpaid,
+  moveTreatToDemurrage,
+  requestTreatUnpaid,
+  treatActive,
+  treatTag,
   changePickupDate,
   EXTRA_EXPRESS,
   findInvoice,
@@ -89,7 +100,7 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
   const [pickup, setPickup] = useState(() => (findInvoice(id)?.pickupDate ?? ''))
 
   /** Phase 38, item 7: whether the Send chooser is open, and whether the PDF is being made. */
-  const [sendOpen, setSendOpen] = useState(false)
+  const [sendDialog, setSendOpen] = useState(false)
   const [sendBusy, setSendBusy] = useState(false)
 
   useEffect(() => subscribeSync(() => setSyncTick((value) => value + 1)), [])
@@ -121,6 +132,13 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
   })
   /** Editing the invoice itself: admins, and staff the owner gave "Create invoices". */
   const mayChangeInvoice = mayMovePickup
+  /**
+   * THIS TASK, ITEM 6 — EMAIL BELONGS TO THE ALL-OFFICES VIEW ONLY.
+   *
+   * Inside a sub account — an office login, or an owner or an admin who has opened a sub account —
+   * the chooser offers WhatsApp and Share…, and no way to email anything. Only the All offices view
+   * keeps Email.
+   */
 
   // The office this invoice was raised at, as it read when it was saved (phase 5D).
   // Whatever that copy leaves blank falls back to the letterhead stored with it.
@@ -386,11 +404,14 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
    * payment carries the newer figures.
    */
   function sendWords(): string {
-    const label = invoice!.number || invoice!.id
-    const paid = formatNaira(invoice!.paidKobo)
-    return invoice!.balanceKobo > 0
-      ? `Invoice ${label} · ${paid} paid, ${formatNaira(invoice!.balanceKobo)} still owed. Thank you.`
-      : `Invoice ${label} · ${paid} paid, nothing outstanding. Thank you.`
+    return draftWords(invoice!)
+  }
+
+  /** The file's own name: the client's name first, then the invoice number. */
+  function pdfFileName(): string {
+    const number = invoice!.number || invoice!.id
+    const client = (invoice!.clientName || '').replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim()
+    return `${client ? `${client} - ` : ''}${number}.pdf`
   }
 
   async function sendByShare() {
@@ -399,11 +420,11 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
     const label = invoice!.number || invoice!.id
     try {
       const blob = await invoicePdfBlob(invoice!, 'INVOICE')
-      const file = new File([blob], `invoice-${label.replace(/[^A-Za-z0-9]/g, '') || 'copy'}.pdf`, {
+      const file = new File([blob], pdfFileName(), {
         type: 'application/pdf',
       })
       if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
-        setError('This phone has no share sheet. Use WhatsApp or Email.')
+        setError('This phone has no share sheet. WhatsApp still works.')
         return
       }
       if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
@@ -424,43 +445,59 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
     }
   }
 
-  /**
-   * WhatsApp wants the number with its country code. The app prices everything in naira, so a
-   * number that starts with the local 0 gets Nigeria's 234 in its place; anything else is used as
-   * the digits it already has.
-   */
-  function whatsappNumber(phone: string): string {
-    const digits = (phone || '').replace(/[^0-9]/g, '')
-    if (!digits) return ''
-    return digits.startsWith('0') ? `234${digits.slice(1)}` : digits
-  }
+  /* TREAT UNPAID: ask, answer, and start demurrage on the unpaid items. */
+  const treatActor = { email: user.email, role: user.role, permissions: user.permissions as unknown as Record<string, boolean> }
 
-  async function sendByWhatsApp() {
+  async function treatRequest() {
     setError(null)
     try {
-      const digits = whatsappNumber(invoice!.clientPhone)
-      const words = encodeURIComponent(sendWords())
-      const url = digits ? `https://wa.me/${digits}?text=${words}` : `https://wa.me/?text=${words}`
-      setSendOpen(false)
-      window.open(url, '_blank', 'noopener,noreferrer')
-      await noteSent('WhatsApp')
+      const saved = await requestTreatUnpaid(invoice!.id, treatActor)
+      await createTreatCheck(saved, user.email)
+      writeAudit({
+        action: 'invoice.assignees',
+        actorEmail: user.email,
+        orgId: invoice!.orgId,
+        target: invoice!.number || invoice!.id,
+        detail: `Treat Unpaid asked for ${invoice!.number || invoice!.id}: the items can be worked on before payment.`,
+      })
+      setNotice('Treat Unpaid is on. The items are in Assigned and the owner has been told.')
+      refresh()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'WhatsApp did not open.')
+      setError(cause instanceof Error ? cause.message : 'Treat Unpaid could not be saved.')
     }
   }
 
-  async function sendByEmail() {
+  async function treatAnswer(decision: 'permitted' | 'declined') {
     setError(null)
     try {
-      const client = listClients(invoice!.orgId).find((item) => item.id === invoice!.clientId) ?? null
-      const to = client?.email ?? ''
-      const subject = encodeURIComponent(`Invoice ${invoice!.number || invoice!.id}`)
-      const body = encodeURIComponent(sendWords())
-      setSendOpen(false)
-      window.location.href = `mailto:${to}?subject=${subject}&body=${body}`
-      await noteSent('Email')
+      await answerTreatUnpaid(invoice!.id, decision, { email: user.email, role: user.role })
+      writeAudit({
+        action: 'invoice.assignees',
+        actorEmail: user.email,
+        orgId: invoice!.orgId,
+        target: invoice!.number || invoice!.id,
+        detail: `Treat Unpaid ${decision} on ${invoice!.number || invoice!.id}.`,
+      })
+      refresh()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'The mail app did not open.')
+      setError(cause instanceof Error ? cause.message : 'That answer could not be saved.')
+    }
+  }
+
+  async function treatMove() {
+    setError(null)
+    try {
+      await moveTreatToDemurrage(invoice!.id, treatActor)
+      writeAudit({
+        action: 'invoice.assignees',
+        actorEmail: user.email,
+        orgId: invoice!.orgId,
+        target: invoice!.number || invoice!.id,
+        detail: `Unpaid items on ${invoice!.number || invoice!.id} moved to demurrage.`,
+      })
+      refresh()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'It could not be moved to demurrage.')
     }
   }
 
@@ -472,10 +509,17 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
       setError(cause instanceof Error ? cause.message : 'The invoice could not be deleted.')
     }
   }
-
-  // The stamp follows the Paid toggle, not the money: a payment on the invoice does not put it
-  // there by itself, and switching the toggle off takes it off while every payment stays.
-  const stamp = invoice.stampOn ? (invoice.status === 'paid' ? 'PAID' : invoice.status === 'part-paid' ? 'PART PAID' : null) : null
+  // ITEM 1 — the stamp follows the Paid stamp toggle and NOTHING else.
+  //
+  // It used to be drawn only when the invoice's status happened to be 'paid', so a shop that raised
+  // an invoice for a client who paid cash before the invoice existed turned the stamp on and saw
+  // nothing at all. The toggle is the authority: on means the stamp is there — on screen, in the
+  // PDF and on the client's copy — and off means it is not, whatever the money says.
+  //
+  // THE WORD IS ALWAYS "PAID". It used to read PART PAID on a part-paid invoice; it no longer does,
+  // because the stamp says the invoice is paid, not how much of it has been. The balance is on the
+  // totals above it, where a figure belongs.
+  const stamp = invoice.stampOn ? 'PAID' : null
 
   /*
    * PHASE 49, ITEM 3 — THE LETTERHEAD'S AUTHORIZED SIGNATURE, ON A PAID INVOICE ONLY.
@@ -488,14 +532,15 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
   const letterhead = readSettings()
   const signatoryName = letterhead.signatoryName.trim()
   /**
-   * THIS TASK, ITEM 3: the owner's own signature, once one is saved on the invoice, is the picture
-   * that sits on the straight line above "Authorized Signatory" — on screen, in print, in the PDF
-   * and in the client copy. It shows whatever the invoice's state, because the owner may sign a paid
-   * invoice. With no ownerSignature saved, this is exactly what it always was: the letterhead's
-   * picture on a paid invoice, and nothing at all otherwise.
+   * ITEM 3 — THE INVOICE'S OWN SIGNATURE, AND NOTHING ELSE.
+   *
+   * The picture comes from `invoice.ownerSignature` and from nowhere else. It used to fall back to
+   * the signature kept on the letterhead in Settings, which meant an invoice could carry the wrong
+   * person's hand. That fallback is gone: the signature is put on from the invoice's own footer, by
+   * the owner or an admin, and an invoice without one shows the Authorised Signatory line empty.
    */
   const ownerSignature: string = invoice.ownerSignature?.dataUrl ?? ''
-  const signatureImage = ownerSignature || (invoice.status === 'paid' ? letterhead.signatureDataUrl : '')
+  const signatureImage = ownerSignature
   /** Has the owner signed this invoice? Send invoice waits for this, with the stamp and money. */
   const signedByOwner = isOwnerSigned(invoice)
   /**
@@ -518,7 +563,7 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
                 ? `Express, ${invoice.expressDays} days`
                 : 'Express'
               : 'Standard'}
-            {invoice.sentAt ? ' · sent' : ''}
+            {sentState(invoice).sent ? ` · ${sentState(invoice).text}` : ''}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -600,6 +645,13 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
                   {line.description ? (
                     <span className="block text-[10.5px] text-muted">Treatment Required: {line.description}</span>
                   ) : null}
+                  {line.speed === 'express' ? (
+                    <span className="block text-[10.5px] text-muted">
+                      Express
+                      {line.expressDays ? ` · ${line.expressDays} ${line.expressDays === 1 ? 'day' : 'days'}` : ''}
+                      {line.expressAmountKobo ? ` · ${formatNaira(line.expressAmountKobo)}` : ''}
+                    </span>
+                  ) : null}
                   {line.notPaid ? <span className="inv-table__flag">not paid</span> : null}
                 </td>
                 <td className="inv-table__num">{line.quantity}</td>
@@ -635,13 +687,16 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
               <span>−{formatNaira(invoice.discountKobo)}</span>
             </p>
           ) : null}
-          {/* PHASE 50, ITEM 2: the Express fee as its own line, just above the Total, and only
-              when one was entered. */}
+          {/* ITEM 4: the Express service as its own line, just above the Total, named exactly as it
+              is on the client's copy and in the PDF — "Express service (N days)" — so every copy of
+              the invoice explains the same amount in the same words. */}
           {invoice.expressAmountKobo !== undefined && invoice.expressAmountKobo > 0 ? (
             <p className="inv-money">
               <span>
-                Express fee
-                {invoice.expressDays !== undefined ? ` (${invoice.expressDays} days)` : ''}
+                Express service
+                {invoice.expressDays !== undefined
+                  ? ` (${invoice.expressDays} ${invoice.expressDays === 1 ? 'day' : 'days'})`
+                  : ''}
               </span>
               <span>{formatNaira(invoice.expressAmountKobo)}</span>
             </p>
@@ -696,8 +751,8 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
           <p className="mt-3 text-[11px] leading-4 text-muted">{invoice.snapshot.aboutText}</p>
         ) : null}
 
-        {invoice.pleaseNote || invoice.snapshot.pleaseNote ? (
-          <p className="mt-2 text-[11px] leading-4 text-muted">{invoice.pleaseNote || invoice.snapshot.pleaseNote}</p>
+        {noteForInvoice(invoice) ? (
+          <p className="mt-2 text-[11px] leading-4 text-muted">{noteForInvoice(invoice)}</p>
         ) : null}
 
         <div className="mt-3 flex justify-end">
@@ -880,6 +935,51 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
           />
       ) : null}
 
+      {invoice.balanceKobo > 0 || invoice.treatUnpaid ? (
+        <Fold title="Treat Unpaid" hint={treatTag(invoice) || 'Work on the items before they are paid'}>
+          <section className="app-card">
+            <p className="text-[12px] leading-5 text-muted">
+              Press Treat Unpaid so the items can be worked on before the client pays. They move to Assigned at once.
+              The owner and the admins are told, and the owner can decline.
+            </p>
+            {invoice.treatUnpaid?.status === 'declined' ? (
+              <p className="mt-2 text-[12px] font-semibold text-stamp">The owner declined. This invoice is back to unpaid.</p>
+            ) : null}
+            <div className="mt-2 flex flex-wrap gap-2">
+              {!treatActive(invoice) && invoice.balanceKobo > 0 ? (
+                <button
+                  type="button"
+                  className="btn-dark admin-small"
+                  style={{ borderRadius: 0 }}
+                  disabled={sendBusy}
+                  onClick={() => void treatRequest()}
+                >
+                  Treat Unpaid
+                </button>
+              ) : null}
+              {invoice.treatUnpaid?.status === 'notified' && user.role === 'admin' ? (
+                <>
+                  <button type="button" className="btn-dark admin-small" style={{ borderRadius: 0 }} onClick={() => void treatAnswer('permitted')}>
+                    Permit
+                  </button>
+                  <button type="button" className="btn-line admin-small" style={{ borderRadius: 0 }} onClick={() => void treatAnswer('declined')}>
+                    Decline
+                  </button>
+                </>
+              ) : null}
+              {treatActive(invoice) && invoice.treatUnpaid?.moved !== true ? (
+                <button type="button" className="btn-line admin-small" style={{ borderRadius: 0 }} onClick={() => void treatMove()}>
+                  Move to demurrage
+                </button>
+              ) : null}
+            </div>
+            {invoice.treatUnpaid?.moved === true && treatActive(invoice) ? (
+              <p className="mt-2 text-[12px] text-muted">Moved to demurrage on {formatDateDDMMYYYY(invoice.treatUnpaid.movedAt ?? '')}.</p>
+            ) : null}
+          </section>
+        </Fold>
+      ) : null}
+
       <section className="app-card">
         <h3 className="text-[15px] font-semibold text-ink">Send</h3>
         {/* THIS TASK, ITEM 2: one line, and it names whichever of the three things is still
@@ -891,40 +991,28 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
               ? `Sent on ${formatDateDDMMYYYY(invoice.sentAt)}. Send it again if the client needs a copy with what is paid now.`
               : 'Signed, stamped and paid, so the client copy can go out.'}
         </p>
-        {sendReady && sendOpen ? (
-          <div className="mt-2 grid gap-2">
-            <button
-              type="button"
-              className="btn-dark justify-center"
-              onClick={() => void sendByShare()}
-              disabled={sendBusy}
-            >
-              {sendBusy ? 'Making the PDF…' : 'Share…'}
-            </button>
-            <button type="button" className="btn-line justify-center" onClick={() => void sendByWhatsApp()}>
-              WhatsApp
-            </button>
-            <button type="button" className="btn-line justify-center" onClick={() => void sendByEmail()}>
-              Email
-            </button>
-            <button type="button" className="btn-line justify-center" onClick={() => setSendOpen(false)}>
-              Discard
-            </button>
-          </div>
-        ) : (
+        {/* SEND GOES TO WHATSAPP: one tap opens WhatsApp. Share… hands over the PDF itself. There is no email. */}
+        <div className="mt-2 grid gap-2">
           <button
             type="button"
-            className="btn-dark mt-2 justify-center"
+            className="btn-dark justify-center"
             onClick={() => {
               setError(null)
               setSendOpen(true)
             }}
-            disabled={!sendReady}
+            disabled={!sendReady || sendBusy}
           >
-            <Icon name="mail" size={16} />
-            {invoice.sentAt ? 'Send again' : 'Send invoice'}
+            {sendBusy ? 'Preparing…' : invoice.sentAt ? 'Send again on WhatsApp' : 'Send on WhatsApp'}
           </button>
-        )}
+          <button
+            type="button"
+            className="btn-line justify-center"
+            onClick={() => void sendByShare()}
+            disabled={!sendReady || sendBusy}
+          >
+            {sendBusy ? 'Making the PDF…' : 'Share…'}
+          </button>
+        </div>
       </section>
 
       {notice ? (
@@ -938,6 +1026,18 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
         <p className="rounded-[6px] border border-gold-deep bg-gold-wash px-3 py-2 text-[13px] leading-5 text-ink" role="alert">
           The Drive could not be written: {invoice.driveError}
         </p>
+      ) : null}
+
+      {sendDialog ? (
+        <SendInvoiceDialog
+          invoice={invoice}
+          actorEmail={user.email}
+          onClose={() => setSendOpen(false)}
+          onSent={() => {
+            setNotice(`Invoice ${invoice.number || invoice.id} went by WhatsApp.`)
+            refresh()
+          }}
+        />
       ) : null}
 
       <PhotosBox invoiceNo={invoice.number} tick={syncTick} />
@@ -962,11 +1062,7 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
           {signatoryName ? <span className="inv-sign-name">{signatoryName}</span> : null}
         </div>
         <div className="inv-sign-stamp-space">
-          {stamp ? (
-            <span className={`inv-sign-stamp ${stamp === 'PAID' ? 'inv-sign-stamp--paid' : 'inv-sign-stamp--part-paid'}`}>
-              {stamp}
-            </span>
-          ) : null}
+          {stamp ? <span className="inv-sign-stamp inv-sign-stamp--paid">{stamp}</span> : null}
         </div>
       </div>
 
@@ -989,9 +1085,12 @@ export function InvoiceView({ id, user, onBack, onDeleted, onEdit }: InvoiceView
   )
 }
 
-/** Kept next to the screen that shows it, so the list and the sheet agree on the words. */
+/**
+ * THE STAMP'S WORD, in one place, for anything outside the sheet that needs it.
+ *
+ * Always "PAID" — never "PART PAID" — whichever way the balance stands; it follows the Paid stamp
+ * switch alone, exactly as the sheet and the PDF do. Empty string means no stamp.
+ */
 export function invoiceStamp(invoice: Invoice): string {
-  if (invoice.status === 'paid') return 'PAID'
-  if (invoice.status === 'part-paid') return 'PART PAID'
-  return ''
+  return invoice.stampOn ? 'PAID' : ''
 }

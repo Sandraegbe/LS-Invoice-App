@@ -75,6 +75,38 @@ export async function readOwnership(): Promise<OwnershipRecord | null> {
 }
 
 /**
+ * ITEM 18 — THE OWNERSHIP RECORD, LIVE.
+ *
+ * The record changes exactly twice in a business's life (the first owner, then a hand-over), but when it
+ * does, every screen that drew the old owner must stop drawing them. This keeps it open and hands back
+ * each version; null still means nobody has claimed the workspace. Returns the stop function.
+ */
+export async function watchOwnership(
+  onChange: (record: OwnershipRecord | null) => void,
+  onError?: (cause: unknown) => void,
+): Promise<() => void> {
+  const db = await firestoreDb()
+  if (!db) return () => undefined
+  const { doc, onSnapshot } = await import('firebase/firestore')
+  return onSnapshot(
+    doc(db, OWNERSHIP_COLLECTION, OWNERSHIP_DOC),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange(null)
+        return
+      }
+      const data = snap.data() as Record<string, unknown>
+      onChange({
+        ownerEmail: String(data.ownerEmail ?? '').toLowerCase(),
+        ownerUid: String(data.ownerUid ?? ''),
+        orgId: String(data.orgId ?? ''),
+      })
+    },
+    (cause) => onError?.(cause),
+  )
+}
+
+/**
  * The very first Owner records the workspace. Written once, by their own account,
  * right after their user document exists — never before, because the rules let a
  * user document be created only while no ownership record is there.

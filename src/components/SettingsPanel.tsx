@@ -2,17 +2,19 @@ import { useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { DraftCard } from './DraftCard'
 import { DrivePanel } from './DrivePanel'
-import { SignPad, type SignActions } from './SignPad'
-import { firebaseConfigured, missingFirebaseKeys } from '../lib/env'
+import { OfficeDriveList } from './OfficeDriveList'
+import { OwnerProfileCard } from './OwnerProfileCard'
+import { Fold } from './Fold'
+import { DeliveryLists } from './DeliveryLists'
+import { SealCard } from './SealCard'
+import { CsvTools } from './CsvTools'
 import { formatNaira } from '../lib/format'
 import { can } from '../data/users'
 import { useDraft, useScrollMemory } from '../lib/drafts'
 import { rebuildClients } from '../data/clients'
 import { readSettings, writeSettings, type BusinessSettings } from '../data/settings'
-import { shrinkPicture, shrinkSignature, MAX_SIDE } from '../lib/image'
-import type { PlaceSection } from '../data/worklist'
+import { shrinkPicture, MAX_SIDE } from '../lib/image'
 import { PHONE_MESSAGE, phoneProblem } from '../lib/format'
-import { lastNumberUsed } from '../data/invoices'
 import { currentOfficeId, insideSubAccount, sectionVisible } from '../data/offices'
 import type { SignedInUser } from '../data/auth'
 
@@ -30,36 +32,33 @@ function toKobo(value: string): number {
 }
 
 /**
- * PHASE 49, ITEM 2 — WHERE THE SIGNATURE PAD KEEPS AN UNFINISHED SIGNATURE FOR THE VISIT.
- *
- * A pad is told a PlaceSection, which is either a work section (assigned, pickup, footer) or an
- * invoice's own key, `invoice:<id>`. This is the letterhead's, spelled so it can never collide with
- * a real invoice: an invoice's id is a random string, never the word "letterhead".
- */
-const SIGNATURE_MEMORY: PlaceSection = 'invoice:letterhead'
-
-/**
  * Settings: the business's own letterhead, and the way into Services.
  *
  * Everything typed here is copied onto each invoice at the moment it is saved, so
  * changing the bank account today never rewrites an invoice already handed to a
  * client.
  */
+/** Two profiles are the same when every filled-in field matches, whatever order or blanks they come in. */
+function sameProfile(left: BusinessSettings, right: BusinessSettings): boolean {
+  const plain = (value: BusinessSettings) =>
+    Object.entries(value as unknown as Record<string, unknown>)
+      .filter(([key, item]) => key !== 'updatedAt' && item !== undefined && item !== null && String(item).trim() !== '')
+      .map(([key, item]) => `${key}=${String(item).trim()}`)
+      .sort()
+      .join('|')
+  return plain(left) === plain(right)
+}
+
 export function SettingsPanel({ user, onServices, onOffices, onOwnership }: SettingsPanelProps) {
   const [form, setForm] = useState<BusinessSettings>(() => readSettings())
   const [notice, setNotice] = useState<string | null>(null)
   const [pictureNote, setPictureNote] = useState<string | null>(null)
   const [pictureError, setPictureError] = useState<string | null>(null)
   const [rebuilding, setRebuilding] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
   const [rebuildNote, setRebuildNote] = useState('')
   const filePicker = useRef<HTMLInputElement | null>(null)
-  const signaturePicker = useRef<HTMLInputElement | null>(null)
-  /** The pad's own Clear and Undo last stroke, drawn in this card's row instead of under the pad. */
-  const signatureActions = useRef<SignActions | null>(null)
-  const [signatureNote, setSignatureNote] = useState<string | null>(null)
   const mayEdit = can(user, 'manageServices')
-  const configured = firebaseConfigured()
-  const missing = missingFirebaseKeys()
 
   /**
    * UNFINISHED WORK, KEPT ON THIS DEVICE (this task). The organization profile being typed is kept
@@ -70,7 +69,7 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
     email: user.email,
     form: 'profile:form',
     value: form,
-    keep: (saved) => JSON.stringify(saved) !== JSON.stringify(readSettings()),
+    keep: (saved) => sameProfile(saved, readSettings()) === false,
     restore: (saved) => setForm({ ...readSettings(), ...saved }),
   })
   useScrollMemory(user.email, 'settings', profileDraft.loaded)
@@ -111,23 +110,6 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
     set('logoDataUrl', result.dataUrl)
   }
 
-  /**
-   * PHASE 49, ITEM 2 — a signature chosen as a picture instead of drawn.
-   *
-   * The person's rule: at most 600 px wide, under 100 KB, and never stretched. lib/image.ts shrinks
-   * it to that, keeping its own proportions; nothing is uploaded to a storage bucket.
-   */
-  async function chooseSignature(file: File | undefined) {
-    if (!file) return
-    const result = await shrinkSignature(file)
-    if (result.error) {
-      setSignatureNote(result.error)
-      return
-    }
-    set('signatureDataUrl', result.dataUrl)
-    setSignatureNote(`Kept at ${result.width}×${result.height}px. Press Save profile to keep it.`)
-  }
-
   function save() {
     if (phoneProblem(form.phone)) {
       setNotice(PHONE_MESSAGE)
@@ -154,7 +136,7 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
   const canSeeDrive = sectionVisible('drive')
   /*
    * The rest are real switches outside an office, and they start off for one: Organization profile,
-   * Sub accounts, Rebuild clients, Invoice numbers, Firebase, Install and offline. Outside an office
+   * Sub accounts, Rebuild clients, Invoice numbers and Firebase. Outside an office
    * every one of them reads as on, so the owner's own Settings screen is exactly what it was.
    */
   const canSeeOrganization = sectionVisible('organization')
@@ -162,9 +144,6 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
   /* Admins and ownership is the owner's own page and is never shown inside an office. */
   const canSeeOwnership = !inside && user.role === 'admin'
   const canSeeRebuild = sectionVisible('rebuild')
-  const canSeeNumbering = sectionVisible('numbering')
-  const canSeeFirebase = sectionVisible('firebase')
-  const canSeeInstall = sectionVisible('install')
 
   return (
     <div className="flex flex-col gap-3">
@@ -174,7 +153,10 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
         <DraftCard
           thing="organization profile"
           savedAt={profileDraft.savedAt}
-          onContinue={() => void profileDraft.restoreNow()}
+          onContinue={() => {
+            void profileDraft.restoreNow()
+            setProfileOpen(true)
+          }}
           onDelete={async () => {
             await profileDraft.discard()
             setForm(readSettings())
@@ -187,11 +169,23 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
       ) : null}
 
       <div className="app-card">
-        <h2 className="text-[17px] font-semibold text-ink">Organization profile</h2>
-        <p className="mt-1 text-[12px] leading-5 text-muted">
-          This is the letterhead printed on every invoice: the logo and name at the top, where the business is, a few
-          words about it, and the account the client pays into.
-        </p>
+        <button
+          type="button"
+          className="flex w-full items-center justify-between gap-2 text-left"
+          aria-expanded={profileOpen}
+          onClick={() => setProfileOpen(!profileOpen)}
+        >
+          <span className="min-w-0">
+            <span className="block text-[15px] font-semibold text-ink">Organization profile</span>
+            <span className="block truncate text-[12px] text-muted">
+              {form.businessName}
+              {form.phone ? ` · ${form.phone}` : ''}
+            </span>
+          </span>
+          <span className="shrink-0 text-[12px] text-muted">{profileOpen ? 'Close' : 'Open'}</span>
+        </button>
+        {profileOpen ? (
+        <>
 
         <div className="mt-3 flex items-start gap-3">
           <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-paper">
@@ -388,107 +382,7 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
           </label>
         </div>
 
-        {/* PHASE 49, ITEM 2 — THE OWNER'S AUTHORIZED SIGNATURE.
-            Owners and admins only, and only in "All offices", because this whole card is drawn
-            inside that branch. A name and a signature are kept in the letterhead (settings/app) as
-            signatoryName and signatureDataUrl; the signature is drawn on the pad or chosen as a PNG
-            or JPG, never wider than 600 px, under 100 KB, and it keeps its own proportions. */}
-        <div className="mt-4 rounded-[6px] border border-line bg-paper p-3">
-          <h3 className="text-[14px] font-semibold text-ink">Authorized signature</h3>
-          <p className="mt-1 text-[12px] leading-5 text-muted">
-            Signed once here, then printed above the signatory&apos;s name on a paid invoice and its PDF. An unpaid
-            invoice never carries it.
-          </p>
-
-          <div className="mt-3 flex items-center gap-3">
-            <div className="flex h-16 w-full max-w-[240px] shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-white">
-              {form.signatureDataUrl ? (
-                <img
-                  src={form.signatureDataUrl}
-                  alt="The authorized signature saved on this letterhead"
-                  className="max-h-full max-w-full object-contain"
-                />
-              ) : (
-                <span className="px-2 text-center text-[10px] leading-3 text-muted">No signature saved yet</span>
-              )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <input
-                ref={signaturePicker}
-                type="file"
-                accept="image/png,image/jpeg"
-                className="hidden"
-                onChange={(event) => {
-                  void chooseSignature(event.target.files?.[0])
-                  event.target.value = ''
-                }}
-              />
-              <button
-                type="button"
-                className="btn-line admin-small"
-                disabled={!mayEdit}
-                onClick={() => signaturePicker.current?.click()}
-              >
-                Choose a PNG or JPG
-              </button>
-              <p className="mt-1 text-[11px] leading-4 text-muted">Or draw it on the pad below.</p>
-            </div>
-          </div>
-
-          <div className="mt-3">
-            <SignPad
-              value={form.signatureDataUrl}
-              memoryKey={SIGNATURE_MEMORY}
-              label="Authorized signature pad"
-              disabled={!mayEdit}
-              showButtons={false}
-              onChange={(image) => {
-                set('signatureDataUrl', image)
-                setSignatureNote(image ? 'Signing. Press Save profile to keep it.' : 'Cleared. Press Save profile to remove it.')
-              }}
-              onActions={(actions) => {
-                signatureActions.current = actions
-              }}
-            />
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="btn-line admin-small"
-                disabled={!mayEdit}
-                onClick={() => {
-                  signatureActions.current?.clear()
-                  set('signatureDataUrl', '')
-                  setSignatureNote('Cleared. Press Save profile to remove it from the letterhead.')
-                }}
-              >
-                Clear
-              </button>
-              <button
-                type="button"
-                className="btn-line admin-small"
-                disabled={!mayEdit}
-                onClick={() => signatureActions.current?.undo()}
-              >
-                Undo last stroke
-              </button>
-              <span className="text-[11px] leading-4 text-muted">
-                {form.signatureDataUrl ? 'A signature is in place.' : 'No signature saved yet.'}
-              </span>
-            </div>
-          </div>
-
-          <label className="mt-3 block">
-            <span className="admin-label">Signatory name</span>
-            <input
-              className="admin-input"
-              value={form.signatoryName}
-              disabled={!mayEdit}
-              placeholder="The name printed under the signature"
-              onChange={(event) => set('signatoryName', event.target.value)}
-            />
-          </label>
-          {signatureNote ? <p className="mt-2 text-[12px] leading-5 text-muted">{signatureNote}</p> : null}
-        </div>
+        {user.role === 'admin' ? <OwnerProfileCard user={user} /> : null}
 
         {mayEdit ? (
           <button type="button" className="btn-dark mt-3 w-full justify-center" onClick={save}>
@@ -500,6 +394,8 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
             Only an admin, or someone holding "Manage services", changes the letterhead.
           </p>
         )}
+        </>
+        ) : null}
         {notice ? <p className="mt-2 text-[12px] text-gold-deep">{notice}</p> : null}
       </div>
         </>
@@ -551,16 +447,44 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
           Google Drive section is on, so a sub user with it switched off never sees it. In "All
           offices" it is the whole business, exactly as before. */}
       {(inside ? canSeeDrive : canSeeSync || canSeeDrive) ? (
-        <DrivePanel
-          orgId={user.orgId}
-          canManage={user.role === 'admin'}
-          canSync={inside ? canSeeDrive : user.role === 'admin'}
-          canDisconnect={user.role === 'admin'}
-          showSync={canSeeSync}
-          showDrive={canSeeDrive}
-          officeId={viewedOffice}
-          inside={inside}
-        />
+        inside ? (
+          <Fold title="Google Drive" keepMounted>
+            <DrivePanel
+              orgId={user.orgId}
+              canManage={user.role === 'admin'}
+              canSync={canSeeDrive}
+              canDisconnect={user.role === 'admin'}
+              showSync={canSeeSync}
+              showDrive={canSeeDrive}
+              officeId={viewedOffice}
+              inside
+            />
+          </Fold>
+        ) : (
+          /* ITEM 10 — in "All offices" there is no single shared card any more: there is one row for
+             each sub account, each with its own status, address and buttons. ITEM 11 — the admin's own
+             panel is not connected to any Drive, so nothing here can reach one on its own behalf. */
+          <OfficeDriveList
+            user={user}
+            canManage={user.role === 'admin'}
+            canDisconnect={user.role === 'admin'}
+            showSync={canSeeSync}
+          />
+        )
+      ) : null}
+
+      <Fold title="Treatment Items List">
+        <DeliveryLists orgId={user.orgId} />
+      </Fold>
+
+      <Fold title="Round stamp">
+        <SealCard />
+      </Fold>
+
+      {user.role === 'admin' ? (
+        <Fold title="Import and export">
+          <CsvTools user={user} />
+        </Fold>
       ) : null}
 
       {/* Clients are kept in the clients collection, whatever happens to the Drive. This puts
@@ -570,52 +494,19 @@ export function SettingsPanel({ user, onServices, onOffices, onOwnership }: Sett
           an admin may turn it on for one. */}
       {!inside && canSeeRebuild ? (
         <section className="app-card">
-          <h3 className="text-[15px] font-semibold text-ink">Clients</h3>
-          <p className="mt-1 text-[13px] leading-5 text-body">
-            Clients stay in the app, whatever happens to Google Drive. Rebuild puts back any record that is missing: first
-            from the invoices already saved here, then, while a Drive is connected, from the JSON records in its Clients
-            folder. It only adds — nothing already on the list is changed or removed.
-          </p>
-          <button type="button" className="btn-line mt-2" disabled={rebuilding} onClick={rebuildClientsNow}>
-            {rebuilding ? 'Rebuilding…' : 'Rebuild clients'}
-          </button>
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0">
+              <span className="block text-[15px] font-semibold text-ink">Clients</span>
+              <span className="block text-[12px] text-muted">Puts back any missing client. It only adds.</span>
+            </span>
+            <button type="button" className="btn-line admin-small shrink-0" disabled={rebuilding} onClick={rebuildClientsNow}>
+              {rebuilding ? 'Rebuilding…' : 'Rebuild clients'}
+            </button>
+          </div>
           {rebuildNote ? <p className="mt-2 text-[12px] leading-4 text-ink">{rebuildNote}</p> : null}
         </section>
       ) : null}
 
-      {!inside && canSeeNumbering ? (
-      <section className="app-card">
-        <h3 className="text-[15px] font-semibold text-ink">Invoice numbers</h3>
-        <p className="mt-1 text-[13px] leading-5 text-body">
-          The next invoice will be {form.invoicePrefix}-{new Date().getFullYear()}-
-          {String(lastNumberUsed() + 1).padStart(4, '0')} · {lastNumberUsed()} given out so far.
-        </p>
-        <p className="mt-1 text-[11px] leading-4 text-muted">
-          Numbers are taken at Save inside a transaction, so two people saving at once never get the same one.
-        </p>
-      </section>
-      ) : null}
-
-      {!inside && canSeeFirebase ? (
-      <section className="app-card">
-        <h3 className="text-[15px] font-semibold text-ink">Firebase</h3>
-        <p className="mt-1 text-[13px] leading-5 text-body">
-          {configured
-            ? 'Connected. Sign-in and the security rules run on your own Firebase project.'
-            : `Not connected yet: ${missing.length} of the six values are still empty, so everything is kept on this device. Paste them into app/.env and rebuild — docs/firebase-auth.md lists the console steps.`}
-        </p>
-      </section>
-      ) : null}
-
-      {!inside && canSeeInstall ? (
-      <section className="app-card">
-        <h3 className="text-[15px] font-semibold text-ink">Install and offline</h3>
-        <p className="mt-1 text-[13px] leading-5 text-body">
-          Open the browser menu and choose "Add to home screen". The page is saved for offline use so the sheets already
-          opened still show with no network.
-        </p>
-      </section>
-      ) : null}
     </div>
   )
 }

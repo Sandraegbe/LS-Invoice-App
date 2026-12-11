@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
+import { SearchBox } from './SearchBox'
 import { DraftCard } from './DraftCard'
+import { Fold } from './Fold'
 import { InviteLinkBox } from './InviteLinkBox'
-import { DISPLAY_TIME_ZONE } from '../lib/env'
 import { isEmail, cleanText } from '../lib/format'
 import { useDraft, useScrollMemory } from '../lib/drafts'
 import {
@@ -15,45 +16,33 @@ import {
 } from '../data/users'
 import {
   DELEGABLE_KEYS,
-  hideInvite,
   listInvitesInDb,
-  personNameFor,
-  removeInviteInDb,
   sendInvite,
-  updateInviteInDb,
+  watchInvitesInDb,
   writeReason,
   type InviteStatus,
   type StaffInvite,
 } from '../data/staff'
+import { listPeopleStrict, watchPeopleStrict, type Person } from '../data/people'
+// THIS TASK, ITEM 2 — every button on this screen writes through this one file, which sends only
+// the fields that changed and waits for the server's answer.
 import {
-  listPeopleStrict,
-  removePerson,
-  setPersonDisabled,
-  setPersonPermissions,
-  setPersonRole,
-  type Person,
-} from '../data/people'
+  fullPermissionMap,
+  readStoredPermissions,
+  refusalOf,
+  targetPath,
+  withWriteTimeout,
+  writeStaffPatch,
+  type StaffTarget,
+} from '../data/staffWrites'
 import { readOwnership } from '../data/ownership'
 // PHASE 51, ITEM 2 — the people who signed in and are waiting for the admin.
 import { WaitingForAccess } from './AccessPanels'
 import { activeOffices, findOffice, insideSubAccount } from '../data/offices'
-import { listAudit, writeAudit } from '../data/audit'
+import { writeAudit, type AuditAction } from '../data/audit'
 import type { SignedInUser } from '../data/auth'
 
 const EMPTY_TICKS: Permissions = permissionsFor('staff')
-
-function when(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString('en-GB', {
-    timeZone: DISPLAY_TIME_ZONE,
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  })
-}
 
 function ticked(permissions: Permissions, keys: readonly Permission[]): string[] {
   return keys.filter((key) => permissions[key]).map((key) => PERMISSION_LABELS[key].toLowerCase())
@@ -71,6 +60,8 @@ interface Row {
   disabled: boolean
   permissions: Permissions
   said: string
+  /** STEP 0, ITEM 6: is there an invites/{email} document for this row's address? */
+  hasInvite: boolean
 }
 
 interface AdminPanelProps {
@@ -103,11 +94,13 @@ export function AdminPanel({ user }: AdminPanelProps) {
   /** PHASE 47, ITEM 5: the address whose invite has just been saved, for its own link box. */
   const [sentLink, setSentLink] = useState('')
   const [error, setError] = useState<string | null>(null)
+  /** ITEM 8: the staff list's own search text, in memory, never reset by a live read. */
+  const [findStaff, setFindStaff] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
-  const [showAll, setShowAll] = useState(false)
+  /** Brought open when an unfinished invite is put back in front of the person. */
+  const [inviteOpen, setInviteOpen] = useState(false)
 
   const isOwner = ownerEmail !== '' && ownerEmail === myEmail
-  const audit = useMemo(() => (allowed ? listAudit() : []), [allowed, invites, people, showAll])
 
   /** Read the two lists the screen shows, and who the owner is. */
   const load = useCallback(async () => {
@@ -133,6 +126,56 @@ export function AdminPanel({ user }: AdminPanelProps) {
     void load()
   }, [load])
 
+  /*
+   * ITEM 18 — the two lists on this screen are LIVE. `load()` still runs first, so the owner's name
+   * and the very first rows are there straight away; the listeners then keep replacing the rows as the
+   * database changes, on this device and on every other one. Both are stopped when the screen closes.
+   */
+  useEffect(() => {
+    if (!allowed) return
+    let live = true
+    const stops: Array<() => void> = []
+    void (async () => {
+      try {
+        const stopInvites = await watchInvitesInDb(
+          orgId,
+          (found) => {
+            if (live) setInvites(found)
+          },
+          (cause) => {
+            if (live) setReadError(`Not read: ${writeReason(cause)}`)
+          },
+        )
+        if (!live) stopInvites()
+        else stops.push(stopInvites)
+        const stopPeople = await watchPeopleStrict(
+          orgId,
+          (found) => {
+            if (live) setPeople(found)
+          },
+          (cause) => {
+            if (live) setReadError(`Not read: ${writeReason(cause)}`)
+          },
+        )
+        if (!live) stopPeople()
+        else stops.push(stopPeople)
+      } catch {
+        /* no listener: the rows `load()` read stay exactly as they are */
+      }
+    })()
+    return () => {
+      live = false
+      for (const stop of stops) stop()
+    }
+  }, [allowed, orgId])
+
+  /**
+   * THIS TASK, ITEM 3: the row a write is waiting on, and the exact words when the server says no.
+   * `busy` already names the row being written, so "Saving…" sits on the row itself and never
+   * leaves it frozen: the eight-second timeout in staffWrites turns silence into a sentence.
+   */
+  const [rowError, setRowError] = useState<{ key: string; line: string } | null>(null)
+
   /**
    * UNFINISHED WORK, KEPT ON THIS DEVICE. The invite being typed — the address, the sub account it is
    * for and the ticks — survives leaving the screen and coming back; a failed save never clears it.
@@ -141,8 +184,13 @@ export function AdminPanel({ user }: AdminPanelProps) {
     email: user.email,
     form: 'invite:form',
     value: { email, officeId, ticks },
+    // A new invite starts with some actions already ticked, so ticks only count when they differ from that start.
     keep: (saved) =>
-      saved.email.trim() !== '' || saved.officeId !== '' || Object.values(saved.ticks ?? {}).some(Boolean),
+      saved.email.trim() !== '' ||
+      saved.officeId !== '' ||
+      (Object.keys(EMPTY_TICKS) as Permission[]).some(
+        (key) => (saved.ticks?.[key] === true) !== (EMPTY_TICKS[key] === true),
+      ),
     restore: (saved) => {
       setEmail(saved.email ?? '')
       setOfficeId(saved.officeId ?? '')
@@ -201,6 +249,7 @@ export function AdminPanel({ user }: AdminPanelProps) {
 
   /** What the list shows: every account that has signed in, then every invite still waiting. */
   const rows = useMemo<Row[]>(() => {
+    const invited = new Set(invites.map((invite) => invite.email))
     const logins: Row[] = people.map((person) => ({
         key: `login:${person.uid}`,
         email: person.email,
@@ -211,6 +260,7 @@ export function AdminPanel({ user }: AdminPanelProps) {
         status: 'accepted',
         disabled: person.disabled,
         permissions: person.permissions,
+        hasInvite: invited.has(person.email),
         said:
           person.email === myEmail
             ? 'That is you — signed in now'
@@ -226,6 +276,16 @@ export function AdminPanel({ user }: AdminPanelProps) {
       // document is untouched and the person keeps their access; a new invite brings it back.
       .filter((invite) => !invite.clearedAt)
       .filter((invite) => !known.has(invite.email) && invite.email !== myEmail)
+      // PART 2D: the newest invite first, the same order as the people above it.
+      .slice()
+      .sort((a, b) => {
+        const left = Date.parse(a.invitedAt || '')
+        const right = Date.parse(b.invitedAt || '')
+        if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return right - left
+        if (Number.isFinite(left) && !Number.isFinite(right)) return -1
+        if (!Number.isFinite(left) && Number.isFinite(right)) return 1
+        return a.email.localeCompare(b.email)
+      })
       .map((invite) => ({
         key: `invite:${invite.email}`,
         email: invite.email,
@@ -236,6 +296,7 @@ export function AdminPanel({ user }: AdminPanelProps) {
         status: invite.status,
         disabled: invite.disabled,
         permissions: invite.permissions,
+        hasInvite: true,
         said: invite.disabled
           ? 'Switched off — the invite will not let them in'
           : invite.status === 'revoked'
@@ -245,148 +306,162 @@ export function AdminPanel({ user }: AdminPanelProps) {
     return [...logins, ...waiting]
   }, [invites, people, myEmail])
 
-  /** A tick, on the person's account once they have signed in, on the invite until then. */
-  async function saveTick(row: Row, key: Permission) {
-    if (row.kind === 'login' && !row.uid) return
-    const next: Permissions = { ...row.permissions, [key]: !row.permissions[key] }
+  /** ITEM 8 — the staff rows the search box leaves showing. Email, name, role and state. */
+  const shownRows = useMemo(() => {
+    const needle = findStaff.trim().toLowerCase()
+    if (!needle) return rows
+    return rows.filter((row) =>
+      [row.email, row.name, row.said, row.role, row.disabled ? 'disabled' : '', row.status]
+        .join(' ')
+        .toLowerCase()
+        .includes(needle),
+    )
+  }, [rows, findStaff])
+
+  /**
+   * THIS TASK, ITEM 2 — THE ONE WRITE EVERY BUTTON ON THIS SCREEN GOES THROUGH.
+   *
+   * `patch` holds the fields that changed and nothing else: Enable sends { disabled: false } and
+   * nothing more. A permissions change reads the map stored on the server first, then writes all
+   * six keys as booleans. Nothing is written optimistically: the row shows "Saving…" while the
+   * server answers, the live listener brings the saved document back, and a refusal is printed
+   * under that row as the server's own code and the document it was writing.
+   */
+  async function applyChange(
+    row: Row,
+    patch: Record<string, unknown>,
+    options?: {
+      target?: StaffTarget
+      audit?: { action: AuditAction; detail: string }
+      done?: string
+      /** A second change, written to this person's invite as well, when they have one. */
+      alsoInvite?: Record<string, unknown>
+    },
+  ): Promise<boolean> {
+    const target: StaffTarget =
+      options?.target ?? (row.kind === 'login' ? { kind: 'person', uid: row.uid } : { kind: 'invite', email: row.email })
+    let path = targetPath(target)
     setBusy(row.key)
     setError(null)
     setMessage(null)
+    setRowError(null)
     try {
-      if (row.kind === 'login') await setPersonPermissions(row.uid, next)
-      else await updateInviteInDb(row.email, { permissions: next })
-      writeAudit({
-        action: 'staff.permissions',
-        actorEmail: user.email,
-        orgId,
-        target: row.email,
-        detail: `${PERMISSION_LABELS[key].toLowerCase()} turned ${next[key] ? 'on' : 'off'} for ${row.email}.`,
-      })
-      setMessage(`${PERMISSION_LABELS[key]} is now ${next[key] ? 'on' : 'off'} for ${row.email}.`)
-      await load()
+      await withWriteTimeout(writeStaffPatch(target, patch))
+      if (options?.alsoInvite && row.kind === 'login' && row.hasInvite) {
+        const second: StaffTarget = { kind: 'invite', email: row.email }
+        path = targetPath(second)
+        await withWriteTimeout(writeStaffPatch(second, options.alsoInvite))
+      }
+      if (options?.audit) {
+        writeAudit({
+          action: options.audit.action,
+          actorEmail: user.email,
+          orgId,
+          target: row.email,
+          detail: options.audit.detail,
+        })
+      }
+      if (options?.done) setMessage(options.done)
+      // The row is never edited by hand: the listener above is already bringing the saved document.
+      void load()
+      return true
     } catch (cause) {
-      setError(`Not saved: ${writeReason(cause)}`)
+      setRowError({ key: row.key, line: `Not saved: ${refusalOf(cause, path)}` })
+      return false
     } finally {
       setBusy(null)
     }
   }
 
+  /** A tick, on the person's account once they have signed in, on the invite until then. */
+  async function saveTick(row: Row, key: Permission) {
+    if (row.kind === 'login' && !row.uid) return
+    const target: StaffTarget =
+      row.kind === 'login' ? { kind: 'person', uid: row.uid } : { kind: 'invite', email: row.email }
+    // The stored map first, then all six keys as booleans: never a map rebuilt from the screen.
+    let stored: Permissions = row.permissions
+    try {
+      const read = await readStoredPermissions(target)
+      if (read) stored = read
+    } catch {
+      /* the live row's own copy stands in when even the read is refused */
+    }
+    const next: Permissions = fullPermissionMap({ ...stored, [key]: !stored[key] })
+    await applyChange(row, { permissions: next }, {
+      audit: {
+        action: 'staff.permissions',
+        detail: `${PERMISSION_LABELS[key].toLowerCase()} turned ${next[key] ? 'on' : 'off'} for ${row.email}.`,
+      },
+      done: `${PERMISSION_LABELS[key]} is now ${next[key] ? 'on' : 'off'} for ${row.email}.`,
+    })
+  }
+
   /**
-   * THIS TASK, ITEM 3: HIDE ONE EMAIL FROM THIS LIST.
+   * THIS TASK, ITEM 4 — HIDE ONE EMAIL FROM THIS LIST.
    *
-   * Offered on an invite that is accepted, revoked or expired — never on a live one, which is
-   * revoked first. It asks, then writes only `clearedAt` and `clearedBy` on invites/{email} and
-   * hides that one row. Nothing is deleted, nobody loses their access, and the audit log keeps its
-   * line, which is only ever added.
+   * Only `clearedAt` and `clearedBy` on invites/{email}: nothing is deleted, nobody loses their
+   * access, and the person keeps their card. A new invite, or switching the person back on, clears
+   * them again. An address with no invite document has nothing to hide, and the button is disabled.
    */
   async function hideRow(row: Row) {
     if (!window.confirm('Hide this email from the list?')) return
-    setBusy(row.key)
-    setError(null)
-    setMessage(null)
-    try {
-      await hideInvite(row.email, user.email)
-      writeAudit({
-        action: 'invite.hidden',
-        actorEmail: user.email,
-        orgId,
-        target: row.email,
-        detail: `${row.email} was hidden from the invite list. Their access is unchanged.`,
-      })
-      setMessage(`${row.email} is hidden from this list. They keep their access, and a new invite brings them back.`)
-      await load()
-    } catch (cause) {
-      setError(`Not hidden: ${writeReason(cause)}`)
-    } finally {
-      setBusy(null)
+    const at = new Date().toISOString()
+    const by = user.email.trim().toLowerCase()
+    const audit = {
+      action: 'invite.hidden' as AuditAction,
+      detail: `${row.email} was hidden from the list. Their access is unchanged.`,
     }
+    if (row.kind === 'login') {
+      // A signed-in person: the card leaves the list (removedAt) and so does their invite, when they
+      // have one. Their access is not changed and nothing is deleted.
+      await applyChange(row, { removedAt: at, removedBy: by }, { alsoInvite: { clearedAt: at, clearedBy: by }, audit })
+      return
+    }
+    await applyChange(row, { clearedAt: at, clearedBy: by }, {
+      target: { kind: 'invite', email: row.email },
+      audit,
+    })
   }
 
   /** Owner only: give someone the admin role, with every tick that role carries. */
   async function makeAdmin(row: Row) {
     if (row.kind !== 'login' || !row.uid) return
-    setBusy(row.key)
-    setError(null)
-    setMessage(null)
-    try {
-      await setPersonRole(row.uid, 'admin')
-      writeAudit({
-        action: 'staff.role-admin',
-        actorEmail: user.email,
-        orgId,
-        target: row.email,
-        detail: `${row.email} was made an admin by the owner.`,
-      })
-      setMessage(`${row.email} is now an admin and may do everything in this business except hand it over.`)
-      await load()
-    } catch (cause) {
-      setError(`Not saved: ${writeReason(cause)}`)
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  /** Switch an account off, or back on. A switched-off person may sign in but writes nothing. */
-  async function switchOff(row: Row) {
-    const next = !row.disabled
-    setBusy(row.key)
-    setError(null)
-    setMessage(null)
-    try {
-      if (row.kind === 'login') await setPersonDisabled(row.uid, next)
-      else await updateInviteInDb(row.email, { disabled: next })
-      writeAudit({
-        action: next ? 'staff.disabled' : 'staff.enabled',
-        actorEmail: user.email,
-        orgId,
-        target: row.email,
-        detail: `${row.email} was ${next ? 'switched off' : 'switched back on'} by the admin.`,
-      })
-      setMessage(`${row.email} is now ${next ? 'switched off' : 'switched back on'}.`)
-      await load()
-    } catch (cause) {
-      setError(`Not saved: ${writeReason(cause)}`)
-    } finally {
-      setBusy(null)
-    }
+    await applyChange(
+      row,
+      { role: 'admin', permissions: fullPermissionMap(permissionsFor('admin')) },
+      {
+        audit: { action: 'staff.role-admin', detail: `${row.email} was made an admin by the owner.` },
+        done: `${row.email} is now an admin and may do everything in this business except hand it over.`,
+      },
+    )
   }
 
   /**
-   * Take someone out for good: their account document goes, and the invite that would let them back in
-   * is closed. A closed invite no longer claims them, so the next sign-in is refused.
+   * Switch an account off, or back on: one field, `disabled`. A switched-off person may sign in but
+   * writes nothing. Switching an invite back on also clears the hide, so the address comes back to
+   * this list without anyone touching the database.
    */
-  async function remove(row: Row) {
-    setBusy(row.key)
-    setError(null)
-    setMessage(null)
-    try {
-      if (row.kind === 'login') {
-        await removePerson(row.uid)
-        try {
-          await updateInviteInDb(row.email, { status: 'revoked' })
-        } catch {
-          /* there was no invite for this account (the owner, say): the account alone is enough */
-        }
-      } else {
-        await removeInviteInDb(row.email)
-      }
-      writeAudit({
-        action: 'staff.removed',
-        actorEmail: user.email,
-        orgId,
-        target: row.email,
-        detail: `${row.email} was taken off the staff list.`,
-      })
-      setMessage(`${row.email} was taken off the staff list.`)
-      await load()
-    } catch (cause) {
-      setError(`Not saved: ${writeReason(cause)}`)
-    } finally {
-      setBusy(null)
+  async function switchOff(row: Row) {
+    const disabling = !row.disabled
+    const patch: Record<string, unknown> = { disabled: disabling }
+    // Switching an invite back ON brings a hidden email back to the list.
+    if (!disabling && row.kind === 'invite') {
+      patch.clearedAt = null
+      patch.clearedBy = null
     }
+    await applyChange(row, patch, {
+      // The person's invite carries the same switch, so the two documents never disagree.
+      alsoInvite: { disabled: disabling, ...(disabling ? {} : { clearedAt: null, clearedBy: null }) },
+      audit: {
+        action: 'staff.disabled',
+        detail: disabling ? `${row.email} was switched off.` : `${row.email} was switched back on.`,
+      },
+      done: disabling
+        ? `${row.email} is switched off: they may sign in but change nothing.`
+        : `${row.email} is switched back on.`,
+    })
   }
 
-  const shown = showAll ? audit : audit.slice(0, 5)
   const subAccounts = activeOffices()
   /*
    * PHASE 46, ITEM 5: inside one office there is no Invite form — not here, and not on the Sub
@@ -401,12 +476,17 @@ export function AdminPanel({ user }: AdminPanelProps) {
       {mayInvite ? (
         <>
       {/* PHASE 51, ITEM 2 — the same waiting list "Admins and ownership" shows, on the Admin tab. */}
-      <WaitingForAccess user={{ email: user.email, orgId }} />
+      <Fold title="Waiting for access">
+        <WaitingForAccess user={{ email: user.email, orgId }} />
+      </Fold>
       {inviteDraft.waiting ? (
         <DraftCard
           thing="staff invite"
           savedAt={inviteDraft.savedAt}
-          onContinue={() => void inviteDraft.restoreNow()}
+          onContinue={() => {
+            void inviteDraft.restoreNow()
+            setInviteOpen(true)
+          }}
           onDelete={async () => {
             await inviteDraft.discard()
             setEmail('')
@@ -422,6 +502,7 @@ export function AdminPanel({ user }: AdminPanelProps) {
         />
       ) : null}
 
+      <Fold title="Invite a staff member" forceOpen={inviteOpen}>
       <section className="app-card">
         <h2 className="text-[16px] font-semibold text-ink">Invite a staff member</h2>
         <p className="mt-1 text-[13px] leading-5 text-muted">
@@ -500,9 +581,11 @@ export function AdminPanel({ user }: AdminPanelProps) {
           />
         ) : null}
       </section>
+      </Fold>
         </>
       ) : null}
 
+      <Fold title="Staff and permissions" hint={rows.length + (rows.length === 1 ? ' person' : ' people')}>
       <section className="app-card">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-[16px] font-semibold text-ink">Staff and permissions</h2>
@@ -513,6 +596,18 @@ export function AdminPanel({ user }: AdminPanelProps) {
           person opens a screen, and the database rules check the same map.
         </p>
 
+        {/* ITEM 8 — the search for the staff list: the same box as every other section. It matches
+            the email, the role words and the state, and it filters as the person types. */}
+        <div className="mt-3">
+          <SearchBox
+            value={findStaff}
+            onChange={setFindStaff}
+            placeholder="Search staff"
+            count={findStaff.trim() ? shownRows.length : undefined}
+            noun="staff"
+          />
+        </div>
+
         {readError ? <p className="form-error mt-3">{readError}</p> : null}
 
         {loading ? (
@@ -521,9 +616,11 @@ export function AdminPanel({ user }: AdminPanelProps) {
           <p className="mt-3 text-[14px] leading-6 text-body">
             Nobody yet. The person you invite above appears here, marked waiting to sign in.
           </p>
+        ) : shownRows.length === 0 ? (
+          <p className="mt-3 text-[14px] leading-6 text-body">No match</p>
         ) : (
           <ul className="mt-3 flex flex-col gap-3">
-            {rows.map((row) => (
+            {shownRows.map((row) => (
               <li className="admin-person" key={row.key}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -531,26 +628,38 @@ export function AdminPanel({ user }: AdminPanelProps) {
                     <p className="mt-0.5 text-[11px] text-muted">{row.said}</p>
                   </div>
                   <span className="tag shrink-0">
-                    {row.disabled ? 'Off' : row.status === 'pending' ? 'Waiting to sign in' : row.role === 'admin' ? 'Admin' : 'Staff'}
+                    {row.disabled ? 'Disabled' : row.status === 'pending' ? 'Waiting to sign in' : row.role === 'admin' ? 'Admin' : 'Staff'}
                   </span>
                 </div>
 
+                {/* STEP 0, ITEM 7: on the owner's own card the ticks are working boxes. The one
+                    exception is "Manage staff and permissions", which stays on and locked —
+                    switching it off would shut the owner out of this very screen. */}
                 <div className="admin-grid mt-2">
                   {DELEGABLE_KEYS.map((key) => (
                     <label className="admin-check" key={key}>
                       <input
                         type="checkbox"
                         checked={row.permissions[key]}
-                        disabled={busy === row.key || row.email === myEmail}
+                        disabled={busy === row.key}
                         onChange={() => void saveTick(row, key)}
                       />
                       <span>{PERMISSION_LABELS[key]}</span>
                     </label>
                   ))}
+                  {row.email === myEmail ? (
+                    <label className="admin-check">
+                      <input type="checkbox" checked readOnly disabled />
+                      <span>{PERMISSION_LABELS.manageStaff}</span>
+                    </label>
+                  ) : null}
                 </div>
+                {row.email === myEmail ? (
+                  <p className="mt-1 text-[11px] text-muted">This one keeps you able to manage access</p>
+                ) : null}
 
                 <div className="mt-2 flex flex-wrap gap-2">
-                  {row.kind === 'login' && row.role === 'staff' ? (
+                  {row.email !== myEmail && row.kind === 'login' && row.role === 'staff' ? (
                     <button
                       type="button"
                       className="btn-line admin-small"
@@ -560,43 +669,40 @@ export function AdminPanel({ user }: AdminPanelProps) {
                       Make admin
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className="btn-line admin-small"
-                    onClick={() => void switchOff(row)}
-                    disabled={busy === row.key || row.email === myEmail}
-                  >
-                    {row.disabled ? 'Enable' : 'Disable'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-line admin-small"
-                    onClick={() => void remove(row)}
-                    disabled={busy === row.key || row.email === myEmail}
-                  >
-                    Remove
-                  </button>
-                  {/* ITEM 8: Hide sits on EVERY invite row, a pending one included — hiding is not
-                      revoking, so nothing about the person's access changes and they can be brought
-                      back with a new invite. There is no "hide all" and nothing is ever deleted. */}
-                  {row.kind === 'invite' ? (
+                  {row.email === myEmail ? null : (
+                    <button
+                      type="button"
+                      className="btn-line admin-small"
+                      onClick={() => void switchOff(row)}
+                      disabled={busy === row.key}
+                    >
+                      {row.disabled ? 'Enable' : 'Disable'}
+                    </button>
+                  )}
+                  {/* ITEM 1: a person's card has exactly THREE buttons — Make admin (owner only,
+                      staff only), Disable (reading "Enable" once switched off) and Hide last. There
+                      is no Remove anywhere: hiding is the one soft path this screen offers. The
+                      owner's own card carries none of them. */}
+                  {row.email === myEmail ? null : (
                     <button
                       type="button"
                       className="btn-line admin-small"
                       onClick={() => void hideRow(row)}
                       disabled={busy === row.key}
+                      title="Hide this email from the list"
                     >
                       Hide
                     </button>
-                  ) : null}
+                  )}
                 </div>
 
-                {row.email === myEmail ? (
-                  <p className="mt-1 text-[11px] text-muted">
-                    This one is you. Another admin has to change your ticks, switch you off or remove you — nobody can do
-                    that to their own account.
-                  </p>
-                ) : null}
+                {/* ITEM 3: the row says what is happening — "Saving…" while the server is
+                    answering, then the exact code if it refuses. Nothing flips back silently. */}
+                {busy === row.key ? <p className="mt-1 text-[11px] text-muted">Saving…</p> : null}
+                {rowError && rowError.key === row.key ? <p className="form-error mt-1">{rowError.line}</p> : null}
+
+                {/* ITEM 4: a person who signed in with no invite document has nothing to hide, and
+                    the button says so instead of doing nothing quietly. */}
 
                 {row.kind === 'login' && row.role === 'staff' && !isOwner ? (
                   <p className="mt-1 text-[11px] text-muted">
@@ -608,42 +714,7 @@ export function AdminPanel({ user }: AdminPanelProps) {
           </ul>
         )}
       </section>
-
-      <section className="app-card">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[16px] font-semibold text-ink">Audit log</h2>
-          <span className="tag">{audit.length}</span>
-        </div>
-        <p className="mt-1 text-[13px] leading-5 text-muted">
-          Who did what, and when — kept in Africa/Lagos time. Lines are only ever added, never changed or deleted.
-        </p>
-
-        {audit.length === 0 ? (
-          <p className="mt-3 text-[14px] leading-6 text-body">Nothing has happened yet.</p>
-        ) : (
-          <ol className="mt-3 flex flex-col gap-2">
-            {shown.map((entry) => (
-              <li className="admin-log" key={entry.id}>
-                <p className="text-[13px] leading-5 text-ink">{entry.detail}</p>
-                <p className="mt-0.5 text-[11px] text-muted">
-                  {when(entry.at)} · {personNameFor(entry.actorEmail)} · {entry.action}
-                </p>
-              </li>
-            ))}
-          </ol>
-        )}
-
-        {audit.length > 5 ? (
-          <button type="button" className="btn-line admin-small mt-3" onClick={() => setShowAll(!showAll)}>
-            {showAll ? 'Show the newest 5' : `Show all ${audit.length}`}
-          </button>
-        ) : null}
-      </section>
-
-      <p className="text-[11px] leading-5 text-muted">
-        Sign-in attempts are limited by Firebase Authentication itself, so this section writes no password rules of its
-        own. Every line above is added to the audit log, and anyone left idle for thirty minutes is signed out.
-      </p>
+      </Fold>
     </div>
   )
 }

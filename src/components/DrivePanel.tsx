@@ -62,6 +62,8 @@ interface DrivePanelProps {
    */
   officeId?: string
   inside?: boolean
+  /** ITEM 10: the heading over the card. A row listed under its own office carries its name. */
+  title?: string
 }
 
 export function DrivePanel({
@@ -70,11 +72,12 @@ export function DrivePanel({
   canSync = canManage,
   canDisconnect = canManage,
   showSync = true,
-  showDrive = true,
   officeId = '',
   inside = false,
+  title,
 }: DrivePanelProps) {
   const [jobs, setJobs] = useState<SyncJob[]>(listJobs)
+  const [showFiles, setShowFiles] = useState(false)
 
   useEffect(() => subscribeSync(() => setJobs(listJobs())), [])
   useEffect(() => {
@@ -116,6 +119,7 @@ export function DrivePanel({
   return (
     <SharedDriveCard
       orgId={orgId}
+      title={title}
       inside={inside}
       officeId={officeId}
       canManage={canSync}
@@ -138,6 +142,10 @@ export function DrivePanel({
               <p className="mt-2 text-[12px] text-ink-soft/60">
                 Every invoice saved so far is in the Drive. New files appear here as they are sent.
               </p>
+            ) : !showFiles ? (
+              <button type="button" className="btn-line admin-small mt-2" onClick={() => setShowFiles(true)}>
+                Show {invoices.length} {invoices.length === 1 ? 'invoice' : 'invoices'} waiting
+              </button>
             ) : (
               <ul className="mt-2 space-y-3">
                 {invoices.map((invoiceNo) => {
@@ -178,14 +186,9 @@ export function DrivePanel({
               </ul>
             )}
 
-            {/* Phase 41: the old connection record is kept as it is and nothing is sent to it any
-                more. No banner, no button: it is simply not spoken to again. All offices only. */}
-            {showDrive && !inside ? (
-              <p className="mt-4 text-[11px] text-ink-soft/45">
-                The old connection to the business’s own Google Drive is kept on file and is no longer used. Nothing was
-                deleted from it.
-              </p>
-            ) : null}
+            {/* ITEM 10 — the sentence about the old business-wide connection is gone. It described a
+                record this app no longer has anything to do with, and the person asked for it to be
+                removed from Settings. Nothing was deleted from that Drive, then or now. */}
         </>
       ) : null}
     </SharedDriveCard>

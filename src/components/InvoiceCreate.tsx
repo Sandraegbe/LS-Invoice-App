@@ -14,26 +14,29 @@ import {
   extraProblem,
   type PaymentEntry,
 } from './PaymentCard'
-import { formatNaira, PHONE_MESSAGE, phoneProblem } from '../lib/format'
+import { formatDateDDMMYYYY, formatNaira, PHONE_MESSAGE, phoneProblem } from '../lib/format'
 import { readDraftSync, useDraft, useScrollMemory } from '../lib/drafts'
-import { DraftCard } from './DraftCard'
 import { activeServices, categoryIsExpress, knownCategories, listCategories } from '../data/services'
 import { findClientByPhone, GENDERS, HEARD_ABOUT, loadClients, saveClient, type Client } from '../data/clients'
 import { readSettings } from '../data/settings'
 import { activeOffices, currentOfficeId, findOffice, officeOf, selectedOffice, subscribeOfficeSwitch, UNASSIGNED, writingOffice } from '../data/offices'
 import { readDrive } from '../data/drive'
-import { PAYMENT_STATUSES, queueInvoiceCreated, queueInvoiceMedia, type AttachmentPlan } from '../data/records'
+import { PAYMENT_STATUSES, queueInvoiceCreated, queueInvoiceMedia, queuePickupDateChanged, type AttachmentPlan } from '../data/records'
 import { recordPaymentOnInvoice } from '../data/handoff'
 import { writeAudit } from '../data/audit'
 import {
+  changePickupDate,
   clientOutstanding,
   createInvoice,
   emptyLine,
   expressDaysOf,
   expressKoboOf,
   findInvoice, lineAmount,
+  mayCreateInvoices,
   maySignForOwner,
   mayManagePayments,
+  saveOwnerSignature,
+  setPaidStamp,
   totalsFor,
   updateInvoice,
   type Invoice,
@@ -43,6 +46,96 @@ import {
 } from '../data/invoices'
 import type { SignedInUser } from '../data/auth'
 import { OwnerSignatureCard, type OwnerSignatureHandle } from './OwnerSignatureCard'
+
+/** One expandable card: a tappable header with a short summary, and the body when it is open. */
+/** The note for an invoice that is paid in full: thanks only. */
+const PAID_NOTE = 'Thank you for patronising us, we appreciate you.'
+/** The note while something is still owed: the thanks, then the demurrage reminder. */
+const OWING_NOTE =
+  'Thank you for patronising us, we appreciate you. Please note that items kept in the office for three days without payment now attract a demurrage fee. Kindly collect your items before demurrage starts.'
+/** The wording the app shipped with; a note the owner wrote themselves is always kept as written. */
+const OLD_BUILT_IN_NOTE =
+  'Items left more than the grace period attract demurrage. Please quote the invoice number on every transfer.'
+/** The owner's own note from Settings, or '' when there is none (or only the old built-in wording). */
+function ownersNote(fromSettings: string | undefined): string {
+  const text = (fromSettings ?? '').trim()
+  return text === OLD_BUILT_IN_NOTE ? '' : text
+}
+
+/** A one-line message handed from a quick save to the blank form that opens straight after it. */
+let pendingReminder = ''
+
+function Panel({
+  title,
+  summary,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string
+  summary?: string
+  open: boolean
+  onToggle: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <section className="app-card">
+      <button
+        type="button"
+        className="flex w-full items-center justify-between gap-3 text-left"
+        onClick={onToggle}
+        aria-expanded={open}
+      >
+        <span className="min-w-0">
+          <span className="block text-[15px] font-semibold text-ink">{title}</span>
+          {summary ? <span className="block truncate text-[12px] text-muted">{summary}</span> : null}
+        </span>
+        <span className="shrink-0 text-[18px] leading-none text-muted" aria-hidden="true">
+          {open ? '−' : '+'}
+        </span>
+      </button>
+      {open ? <div className="mt-3 border-t border-line pt-3">{children}</div> : null}
+    </section>
+  )
+}
+
+/** One row of the form, in the reference's style: the name on the left, the value and a chevron on the right. */
+function Row({
+  title,
+  value,
+  required,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string
+  value?: string
+  required?: boolean
+  open: boolean
+  onToggle: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <div className="border-b border-line last:border-b-0">
+      <button
+        type="button"
+        className="flex w-full items-center justify-between gap-3 px-4 py-4 text-left"
+        onClick={onToggle}
+        aria-expanded={open}
+      >
+        <span className="text-[15px] text-ink">
+          {title}
+          {required ? <span className="text-danger"> *</span> : null}
+        </span>
+        <span className="flex min-w-0 items-center gap-2 text-[13px] text-muted">
+          <span className="truncate">{value}</span>
+          <span aria-hidden="true">{open ? '▴' : '▾'}</span>
+        </span>
+      </button>
+      {open ? <div className="px-4 pb-4">{children}</div> : null}
+    </div>
+  )
+}
 
 interface InvoiceCreateProps {
   user: SignedInUser
@@ -181,6 +274,70 @@ function todayInput(): string {
   return `${now.getFullYear()}-${month}-${day}`
 }
 
+/**
+ * Every line carries its own service level. A line saved before this change has none, so it takes
+ * the level the whole invoice had: an Express invoice's lines stay Express.
+ */
+function withLevels(
+  lines: InvoiceLine[],
+  fallback: InvoiceSpeed | undefined,
+  days?: number,
+  feeKobo?: number,
+): InvoiceLine[] {
+  // An older invoice had ONE Express fee for the whole invoice. It goes onto its first Express
+  // line, and the days onto every Express line, so the total stays exactly what it was.
+  let placed = lines.some((line) => (line.expressAmountKobo ?? 0) > 0)
+  return lines.map((line) => {
+    const level: InvoiceSpeed = line.speed ?? (fallback === 'express' ? 'express' : 'standard')
+    const next: InvoiceLine = { ...line, speed: level }
+    if (level !== 'express') return next
+    if (next.expressDays === undefined && days) next.expressDays = days
+    if (!placed && feeKobo && feeKobo > 0) {
+      next.expressAmountKobo = feeKobo
+      placed = true
+    }
+    return next
+  })
+}
+
+/** What each Express line charges, added up: the one Express amount the invoice carries. */
+function expressTotalOf(lines: InvoiceLine[]): number {
+  return lines.reduce(
+    (sum, line) => sum + (line.speed === 'express' ? Math.max(0, Math.round(line.expressAmountKobo ?? 0)) : 0),
+    0,
+  )
+}
+
+/** The days, when every Express line that names days names the same number; otherwise none. */
+function commonExpressDays(lines: InvoiceLine[]): number | undefined {
+  const seen = new Set<number>()
+  for (const line of lines) {
+    if (line.speed !== 'express') continue
+    const days = expressDaysOf(line.expressDays)
+    if (days !== undefined) seen.add(days)
+  }
+  return seen.size === 1 ? [...seen][0] : undefined
+}
+
+/** A Standard line carries no Express days or amount. */
+function cleanedLines(lines: InvoiceLine[]): InvoiceLine[] {
+  return lines.map((line) =>
+    line.speed === 'express'
+      ? { ...line, expressDays: expressDaysOf(line.expressDays), expressAmountKobo: expressKoboOf(line.expressAmountKobo) }
+      : { ...line, speed: 'standard', expressDays: undefined, expressAmountKobo: undefined },
+  )
+}
+
+/** Put an amount on the first Express line that has none (the "Express fee" answer on payment). */
+function placeFee(lines: InvoiceLine[], kobo: number): InvoiceLine[] {
+  let done = false
+  return lines.map((line) => {
+    if (done || line.speed !== 'express' || (line.expressAmountKobo ?? 0) > 0) return line
+    done = true
+    return { ...line, expressAmountKobo: kobo }
+  })
+}
+
 const ITEM_PLACEHOLDER = 'Black CHANEL heel shoe'
 const DESCRIPTION_PLACEHOLDER = 'Replace heel cap and re-dye left side'
 
@@ -243,6 +400,11 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
   const [clientsError, setClientsError] = useState<string | null>(null)
   /** Set when the client was saved on this device but the clients collection did not answer. */
   const [clientNote, setClientNote] = useState<string | null>(null)
+  /** The line left by a Save draft, shown on the blank form that followed it. */
+  const [reminder, setReminder] = useState(() => pendingReminder)
+  useEffect(() => {
+    pendingReminder = ''
+  }, [])
   const [clientsTry, setClientsTry] = useState(0)
   useEffect(() => {
     let live = true
@@ -283,36 +445,25 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     boot?.issuedAt || (existing ? existing.issuedAt.slice(0, 10) : todayInput()),
   )
   const [dueAt] = useState(() => (existing ? existing.dueAt.slice(0, 10) : todayInput()))
-  const [speed, setSpeed] = useState<InvoiceSpeed>(() => boot?.speed ?? existing?.speed ?? 'standard')
-  /**
-   * PHASE 50, ITEM 1: the two Express boxes, both optional from end to end.
-   *
-   * They are held as the words in the boxes (so an empty box really is empty, not a zero), and they
-   * are only read while Express is chosen. Nothing here is ever required: Save and Save draft work
-   * exactly as before with both of them empty, and a blank is written to the invoice as nothing.
-   */
-  const [expressDays, setExpressDays] = useState(() =>
-    boot?.expressDays !== undefined
-      ? String(boot.expressDays)
-      : existing?.expressDays !== undefined
-        ? String(existing.expressDays)
-        : '',
-  )
-  const [expressAmount, setExpressAmount] = useState(() =>
-    boot?.expressAmount !== undefined
-      ? boot.expressAmount
-      : existing?.expressAmountKobo
-        ? toNaira(existing.expressAmountKobo)
-        : '',
-  )
   const [lines, setLines] = useState<InvoiceLine[]>(() => {
-    if (boot && Array.isArray(boot.lines) && boot.lines.length > 0) return boot.lines
-    return existing && existing.lines.length > 0 ? existing.lines : [emptyLine()]
+    if (boot && Array.isArray(boot.lines) && boot.lines.length > 0) return withLevels(boot.lines, boot.speed, expressDaysOf(boot.expressDays), toKobo(boot.expressAmount ?? ''))
+    return existing && existing.lines.length > 0 ? withLevels(existing.lines, existing.speed, existing.expressDays, existing.expressAmountKobo) : [emptyLine()]
   })
+  /** The invoice as a whole is Express when any line is. Each line carries its own level. */
+  const speed: InvoiceSpeed = lines.some((line) => line.speed === 'express') ? 'express' : 'standard'
+  /** Which cards are open. Kept in memory only; nothing is stored. */
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+  const isOpen = (key: string) => open[key] === true
+  const toggle = (key: string) => setOpen((current) => ({ ...current, [key]: !current[key] }))
+  const openCard = (key: string) => setOpen((current) => ({ ...current, [key]: true }))
   const [discount, setDiscount] = useState(() => boot?.discount ?? toNaira(existing?.discountKobo ?? 0))
   const [discountReason, setDiscountReason] = useState(() => boot?.discountReason ?? existing?.discountReason ?? '')
   const [pleaseNote, setPleaseNote] = useState(
-    () => boot?.pleaseNote || existing?.pleaseNote || settings.pleaseNote,
+    () => boot?.pleaseNote || existing?.pleaseNote || ownersNote(settings.pleaseNote) || OWING_NOTE,
+  )
+  /** Once the note is typed in or was already saved, it is left exactly as written. */
+  const [noteTouched, setNoteTouched] = useState(
+    () => Boolean(boot?.pleaseNote || existing?.pleaseNote || ownersNote(settings.pleaseNote)),
   )
   const [notPaidReason, setNotPaidReason] = useState(() => boot?.notPaidReason ?? existing?.notPaidReason ?? '')
   const [notPaidAgreed, setNotPaidAgreed] = useState(() => boot?.notPaidAgreed ?? existing?.notPaidAgreed ?? false)
@@ -329,7 +480,14 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     ...(boot?.payment ?? {}),
   }))
   const [mismatch, setMismatch] = useState<string | null>(null)
+  /** Moving a pick-up date that is already on a saved invoice: the new date and why. */
+  const [pickupNew, setPickupNew] = useState('')
+  const [pickupReason, setPickupReason] = useState('')
   const mayPay = mayManagePayments(user)
+  const mayMovePickup = mayCreateInvoices({
+    role: user.role,
+    permissions: user.permissions as unknown as Record<string, boolean>,
+  })
   /**
    * THIS TASK, ITEM 2: the signature section of a saved invoice, so Save can ask it to save an
    * unsaved drawing first. It is null on a new invoice, where there is no signature to keep.
@@ -457,8 +615,6 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     showMore,
     issuedAt,
     speed,
-    expressDays,
-    expressAmount,
     lines,
     discount,
     discountReason,
@@ -493,17 +649,17 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       setBio(saved.bio ?? boot?.bio ?? '')
       setShowMore(Boolean(saved.showMore ?? boot?.showMore))
       if (saved.issuedAt || boot?.issuedAt) setIssuedAt(saved.issuedAt || (boot?.issuedAt ?? ''))
-      setSpeed(saved.speed ?? boot?.speed ?? 'standard')
       setLines(
         Array.isArray(saved.lines) && saved.lines.length > 0
-          ? saved.lines
+          ? withLevels(saved.lines, saved.speed, expressDaysOf(saved.expressDays), toKobo(saved.expressAmount ?? ''))
           : Array.isArray(boot?.lines) && boot.lines.length > 0
-            ? boot.lines
+            ? withLevels(boot.lines, boot.speed, expressDaysOf(boot?.expressDays), toKobo(boot?.expressAmount ?? ''))
             : [emptyLine()],
       )
       setDiscount(saved.discount ?? boot?.discount ?? '')
       setDiscountReason(saved.discountReason ?? boot?.discountReason ?? '')
       setPleaseNote(saved.pleaseNote ?? boot?.pleaseNote ?? '')
+      if (saved.pleaseNote && saved.pleaseNote !== PAID_NOTE && saved.pleaseNote !== OWING_NOTE) setNoteTouched(true)
       setNotPaidReason(saved.notPaidReason ?? boot?.notPaidReason ?? '')
       setNotPaidAgreed(Boolean(saved.notPaidAgreed ?? boot?.notPaidAgreed))
       setPayment({ ...emptyPaymentEntry(todayInput()), ...(boot?.payment ?? {}), ...(saved.payment ?? {}) })
@@ -535,36 +691,13 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     onRestart?.()
   }
 
-  /**
-   * PHASE 25, ITEM 4 — "Delete draft" on the form's own card: the card has already asked, so this
-   * only lets the draft go and blanks the screen, so the deleted words cannot come back on the
-   * next keystroke. A saved invoice is not touched: this screen's draft is a separate thing.
-   */
-  async function dropDraftAndBlank() {
-    await workDraft.discard()
-    setError(null)
-    onRestart?.()
-  }
-
-  /** Begin again on a blank invoice, saying so first when there is work to lose. */
-  async function startNewInvoice() {
-    if (workDraft.waiting || hasWork) {
-      const sure = window.confirm(
-        'Start a new invoice? The unfinished work on this screen is discarded from this device.',
-      )
-      if (!sure) return
-    }
-    await workDraft.discard()
-    onStartNew?.()
-  }
-
   function mediaFor(id: string): MediaState {
     return media[id] ?? emptyMedia()
   }
 
   /* PHASE 50, ITEMS 1 AND 2: the Express boxes are read only while Express is chosen. A blank is
      nothing at all, and the fee is the box in whole kobo. */
-  const expressFeeKobo = speed === 'express' ? (expressKoboOf(toKobo(expressAmount)) ?? 0) : 0
+  const expressFeeKobo = expressTotalOf(lines)
   const priced = totalsFor({
     lines,
     discountKobo: toKobo(discount),
@@ -593,6 +726,11 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
   const typedKobo = payment.paid ? nairaToKobo(payment.amount) : 0
   const paidNowKobo = Math.min(typedKobo, priced.totalKobo)
   const balanceNowKobo = Math.max(priced.totalKobo - paidNowKobo, 0)
+  /** Paid in full: thanks only. Anything still owed: thanks and the demurrage reminder. */
+  const autoNote = priced.totalKobo > 0 && balanceNowKobo === 0 ? PAID_NOTE : OWING_NOTE
+  useEffect(() => {
+    if (!noteTouched) setPleaseNote(autoNote)
+  }, [autoNote, noteTouched])
 
   /**
    * What this client still owes on their OTHER invoices. Worked out from the
@@ -615,7 +753,13 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       .slice(0, 6)
   }, [clients, query])
 
-  function patchLine(id: string, patch: Partial<InvoiceLine>) {
+  function patchLine(id: string, given: Partial<InvoiceLine>) {
+    // A category with "Express by default" switched on starts THIS line as Express. The person can
+    // always change the line back, and no category name is written into the code.
+    const patch: Partial<InvoiceLine> =
+      given.category !== undefined && categoryIsExpress(given.category, user.orgId)
+        ? { ...given, speed: 'express' }
+        : given
     setLines((current) =>
       current.map((line) => {
         if (line.id !== id) return line
@@ -623,13 +767,6 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
         return { ...next, amountKobo: lineAmount(next) }
       }),
     )
-    /*
-     * PHASE 50, ITEM 3: a category with "Express by default" switched on makes the invoice start as
-     * Express. It is asked by name, so no category name is written into the code, and it only ever
-     * switches Express ON — the person can always change the Service level back, and a later
-     * change of the line's category never fights that choice.
-     */
-    if (patch.category !== undefined && categoryIsExpress(patch.category, user.orgId)) setSpeed('express')
   }
 
   /**
@@ -682,7 +819,7 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     setBio('')
   }
 
-  async function save(force = false) {
+  async function save(force = false, quick = false) {
     setError(null)
     setMismatch(null)
     /**
@@ -707,15 +844,25 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       setOfficePicked(true)
       officeNow = chosen
     }
-    if (!clientName.trim()) {
+    // SAVE DRAFT (busy periods): a new invoice may be saved without the client's name or number, to be
+    // completed later. Everything else is checked exactly as for a normal save.
+    if (!quick && !clientName.trim()) {
+      openCard('client')
       setError('Say who the invoice is for: type the client name, or search for one already saved.')
       return
     }
-    if (!clientPhone.trim()) {
+    if (!quick && !clientPhone.trim()) {
+      openCard('client')
       setError('The client number goes on the invoice.')
       return
     }
-    if (phoneProblem(clientPhone)) {
+    if (quick && !lines.some((line) => (line.service.trim() || line.item.trim()) && (line.notPaid || line.rateKobo > 0))) {
+      openCard('lines')
+      setError('Add at least one service line with its rate before saving a draft.')
+      return
+    }
+    if ((!quick || clientPhone.trim()) && phoneProblem(clientPhone)) {
+      openCard('client')
       setError(PHONE_MESSAGE)
       return
     }
@@ -723,6 +870,7 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       (line) => (line.service.trim() || line.item.trim()) && !line.notPaid && line.rateKobo <= 0,
     )
     if (blankRate >= 0) {
+      openCard('lines')
       setError(
         `Line ${blankRate + 1} has no rate. Type what it costs, or tick Not paid when nothing is charged yet.`,
       )
@@ -734,6 +882,11 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     }
     if (anyNotPaid && !notPaidAgreed) {
       setError('Tick that the client agreed the rest of the balance stays outstanding before saving.')
+      return
+    }
+    if (existing && pickupNew && pickupNew !== (existing.pickupDate ?? '') && existing.pickupDate && !pickupReason.trim()) {
+      openCard('pickup')
+      setError('Write a short reason for the new pick-up date.')
       return
     }
     // Paid on: every payment field is required, and a status that disagrees with the amount is
@@ -752,6 +905,7 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
     if (payment.paid && !editing) {
       const problem = paymentProblem(payment, paymentFacts)
       if (problem) {
+        openCard('payment')
         setError(problem)
         return
       }
@@ -764,6 +918,7 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
        */
       const answer = extraProblem(payment, paymentFacts)
       if (answer) {
+        openCard('payment')
         setError(answer)
         return
       }
@@ -771,12 +926,13 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       // of its own yet; an Express invoice that already carries a fee keeps it as it is.
       const feeAnswerTurnsIntoFee = speed === 'express' && expressFeeKobo === 0
       if (extraKobo > 0 && payment.extraFor === EXTRA_FEE && feeAnswerTurnsIntoFee) {
-        setExpressAmount(toNaira(extraKobo))
+        setLines((current) => placeFee(current, extraKobo))
       }
       // Nothing more to ask once the extra has an answer: the amount matches the invoice.
       if (!force && extraKobo === 0) {
         const question = paymentMismatch(payment, paymentFacts)
         if (question) {
+          openCard('payment')
           setMismatch(question)
           return
         }
@@ -793,23 +949,31 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       // THE CLIENT IS WRITTEN IN THIS SAME STEP, on a new invoice and on an edit alike, and
       // whether or not Google Drive is connected: matched by the cleaned number, so the same
       // person is never saved twice, and never kept out of the collection by the Drive.
-      const clientSave = await saveClient(
-        {
-          id: clientId || existing?.clientId || undefined,
-          name: clientName,
-          phone: clientPhone,
-          address: clientAddress,
-          email: clientEmail,
-          gender,
-          heardAbout,
-          socialPlatform,
-          socialHandle,
-          bio,
-        },
-        { email: user.email, orgId: user.orgId },
-      )
-      const client = clientSave.client
-      setClientNote(clientSave.cloudError || null)
+      // A draft saved without the client's name or number does not create a client record yet: it is
+      // made when the details are completed on the invoice.
+      const skipClient = quick && !existing && (!clientName.trim() || !clientPhone.trim())
+      const clientSave = skipClient
+        ? null
+        : await saveClient(
+            {
+              id: clientId || existing?.clientId || undefined,
+              name: clientName,
+              phone: clientPhone,
+              address: clientAddress,
+              email: clientEmail,
+              gender,
+              heardAbout,
+              socialPlatform,
+              socialHandle,
+              bio,
+            },
+            { email: user.email, orgId: user.orgId },
+          )
+      const client = clientSave
+        ? clientSave.client
+        : { id: clientId, name: clientName.trim(), phone: clientPhone.trim(), address: clientAddress.trim() }
+      setClientNote(clientSave?.cloudError || null)
+      const savedLines = cleanedLines(extraAsFee ? placeFee(lines, extraKobo) : lines)
       const draft: InvoiceDraft = {        clientId: client.id,
         clientName: client.name,
         clientPhone: client.phone,
@@ -820,14 +984,9 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
         speed,
         // PHASE 50, ITEMS 1 AND 2: the two Express boxes, only while Express is chosen. A blank
         // arrives at the data layer as undefined, so an empty box is stored as nothing at all.
-        expressDays: speed === 'express' ? expressDaysOf(expressDays.trim() === '' ? undefined : Number(expressDays)) : undefined,
-        expressAmountKobo:
-          speed === 'express'
-            ? extraAsFee
-              ? extraKobo
-              : expressKoboOf(toKobo(expressAmount))
-            : undefined,
-        lines,
+        expressDays: commonExpressDays(savedLines),
+        expressAmountKobo: expressKoboOf(expressTotalOf(savedLines)),
+        lines: savedLines,
         discountKobo: toKobo(discount),
         discountReason,
         demurrageDays: 0,
@@ -845,6 +1004,76 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       const invoice = existing
         ? await updateInvoice(existing.id, draft, { email: user.email, role: user.role })
         : await createInvoice(draft, { email: user.email, orgId: user.orgId })
+
+      // A saved invoice whose pick-up date was moved here: the same change the invoice screen makes,
+      // with its reason, its audit line and its Drive note.
+      if (existing && pickupNew && pickupNew !== (existing.pickupDate ?? '') && mayMovePickup) {
+        try {
+          const after = await changePickupDate(
+            existing.id,
+            pickupNew,
+            { email: user.email, role: user.role, permissions: user.permissions as unknown as Record<string, boolean> },
+            pickupReason,
+          )
+          writeAudit({
+            action: 'invoice.pickup-date-changed',
+            actorEmail: user.email,
+            orgId: existing.orgId,
+            target: existing.number,
+            detail: `Pick-up date of ${existing.number} moved to ${pickupNew}${pickupReason.trim() ? `: ${pickupReason.trim()}` : ''}.`,
+          })
+          await queuePickupDateChanged(invoice, after, { email: user.email, name: user.name })
+        } catch (cause) {
+          setError(
+            `The invoice is saved, but the pick-up date was not changed: ${
+              cause instanceof Error ? cause.message : 'unknown reason'
+            }. Open the invoice and change it there.`,
+          )
+        }
+      }
+
+      /*
+       * ITEM 2 — THE SIGNATURE AND THE PAID STAMP ON A NEW INVOICE.
+       *
+       * The footer above kept the drawing and the stamp choice in memory while the form was open.
+       * They are written here, straight after the invoice exists and before its Drive copies are
+       * queued, so an invoice raised by the owner can be signed and stamped in the one Save. Each one
+       * is its own write and its own failure: if either refuses, the invoice is still saved and the
+       * sentence at the bottom says exactly which part did not go through.
+       */
+      if (!existing) {
+        const picked = signatureRef.current?.collect() ?? null
+        if (picked?.dataUrl) {
+          try {
+            await saveOwnerSignature(
+              invoice.id,
+              { dataUrl: picked.dataUrl },
+              { email: user.email, name: user.name, role: user.role },
+            )
+          } catch (cause) {
+            setError(
+              `The invoice is saved, but the signature was not: ${
+                cause instanceof Error ? cause.message : 'unknown reason'
+              }. Open the invoice and sign it there.`,
+            )
+          }
+        }
+        if (picked?.stampOn) {
+          try {
+            await setPaidStamp(invoice.id, true, '', {
+              email: user.email,
+              role: user.role,
+              permissions: user.permissions as unknown as Record<string, boolean>,
+            })
+          } catch (cause) {
+            setError(
+              `The invoice is saved, but the PAID stamp was not: ${
+                cause instanceof Error ? cause.message : 'unknown reason'
+              }. Open the invoice and turn it on there.`,
+            )
+          }
+        }
+      }
 
       // The Drive handoff (phase 6, item 3): the record, the photos, the videos and the links.
       // Nothing goes to Incoming Invoices here — that folder waits for the PAID stamp.
@@ -941,6 +1170,13 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       }
       // The invoice is saved, so the draft on this device has done its work.
       await workDraft.discard()
+      if (quick && !existing) {
+        pendingReminder = `Saved ${invoice.number} as a draft invoice. Complete the client name and number on it when you can. It is under Not paid.`
+        if (onStartNew) {
+          onStartNew()
+          return
+        }
+      }
       onSaved(invoice.id)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'The invoice could not be saved.')
@@ -948,6 +1184,24 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
       setBusy(false)
     }
   }
+
+  /** A saved invoice with a date or a payment moves its pick-up date on its own; otherwise the date rides with the payment. */
+  const pickupMoves = Boolean(existing && (existing.pickupDate || existing.paidKobo > 0))
+  const pickupShown = pickupMoves ? pickupNew || existing?.pickupDate || '' : payment.pickupDate || ''
+  /** The card's name: office logins see Notes; the admin panel adds the office choice. */
+  const notesTitle = user.role === 'admin' ? 'Notes and Add office' : 'Notes'
+  const expressCount = lines.filter((line) => line.speed === 'express').length
+  const chip = (key: string, label: string) => (
+    <button
+      key={key}
+      type="button"
+      className="inv-filter"
+      aria-pressed={isOpen(key)}
+      onClick={() => toggle(key)}
+    >
+      {isOpen(key) ? '−' : '+'} {label}
+    </button>
+  )
 
   return (
     <div className="flex flex-col gap-3 pb-20">
@@ -959,103 +1213,89 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
         </button>
       </div>
 
-      {/* PHASE 25, ITEM 4: the card the person asked for, at the top of the form, with the same
-          three buttons the list has. Edit draft puts the waiting words back; Delete draft and Start
-          new both ask first. Opening this screen with a draft present already fills it in below. */}
-      {workDraft.waiting ? (
-        <DraftCard
-          thing={existing ? 'invoice edit' : 'invoice'}
-          savedAt={workDraft.savedAt}
-          photosElsewhere={workDraft.mediaElsewhere}
-          onContinue={() => void workDraft.restoreNow()}
-          onDelete={dropDraftAndBlank}
-          onStartNew={startNewInvoice}
+      {/* THE TOP LINE: find a saved client, start a new invoice, discard the draft. */}
+      <div className="flex items-center gap-2">
+        <input
+          className="admin-input min-w-[100px] flex-1"
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setShowMatches(true)
+          }}
+          onFocus={() => setShowMatches(true)}
+          placeholder="Search a saved client"
+          aria-label="Search a saved client"
         />
-      ) : null}
-
-      <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className="inv-filter" onClick={discardDraft} disabled={!workDraft.waiting}>
+        {workDraft.waiting ? (
+          <button type="button" className="inv-filter shrink-0" onClick={() => void workDraft.restoreNow()}>
+            Edit draft
+          </button>
+        ) : null}
+        <button type="button" className="inv-filter shrink-0" onClick={discardDraft}>
           Discard draft
         </button>
-        <button type="button" className="inv-filter" onClick={startNewInvoice}>
-          Start a new invoice
-        </button>
-        {workDraft.waiting ? (
-          <span className="text-[11px] text-muted">Draft kept on this device</span>
+        {!existing ? (
+          <button type="button" className="inv-filter shrink-0" onClick={() => void save(false, true)} disabled={busy}>
+            Save draft
+          </button>
         ) : null}
+
       </div>
+      {showMatches && matches.length > 0 ? (
+        <ul className="-mt-2 overflow-hidden rounded-[6px] border border-line bg-white">
+          {matches.map((client) => (
+            <li key={client.id}>
+              <button
+                type="button"
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-gold-wash"
+                onClick={() => {
+                  pickClient(client)
+                  openCard('client')
+                }}
+              >
+                <span className="text-[13px] text-ink">{client.name}</span>
+                <span className="text-[12px] text-muted">{client.phone}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {clientsError ? (
+        <p className="flex items-center gap-2 text-[12px] leading-4 text-ink">
+          {clientsError}
+          <button type="button" className="btn-line" onClick={() => setClientsTry((value) => value + 1)}>
+            Retry
+          </button>
+        </p>
+      ) : null}
+      {reminder ? (
+        <div className="flex items-start justify-between gap-2 rounded-[6px] border border-gold-deep bg-gold-wash px-3 py-2 text-[12px] leading-5 text-ink" role="status">
+          <span>{reminder}</span>
+          <button type="button" className="inv-filter shrink-0" onClick={() => setReminder('')}>
+            Got it
+          </button>
+        </div>
+      ) : null}
+      {clientNote ? <p className="text-[12px] leading-4 text-ink">{clientNote}</p> : null}
+      {showMatches && query.trim() && !clientsError && matches.length === 0 ? (
+        <p className="-mt-2 text-[12px] text-muted">No saved client matches that. Filling the name below saves a new one.</p>
+      ) : null}
 
-      {/* 1. the invoice's own head, filling in as the invoice is typed */}
-      <InvoiceCard
-        businessName={officeName}
-        number={existing ? existing.number : 'on save'}
-        date={issuedAt ? new Date(`${issuedAt}T09:00:00Z`).toISOString() : ''}
-        clientName={clientName}
-        clientPhone={clientPhone}
-        lines={lines.map((line) => ({
-          serial: line.serial,
-          service: line.service,
-          item: line.item,
-          quantity: line.quantity,
-          rateKobo: line.rateKobo,
-          amountKobo: line.amountKobo,
-          notPaid: line.notPaid,
-        }))}
-        totalKobo={priced.totalKobo}
-        filled={Boolean(clientName.trim())}
-      />
-
-      {/* 2. who it is for */}
-      <section className="app-card">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[15px] font-semibold text-ink">Who it is for</h3>
-          {clientId ? (
+      <div className="overflow-hidden rounded-[10px] border border-line bg-white">
+        <Row
+          title="Client"
+          required
+          value={clientName.trim() || 'Name and number'}
+          open={isOpen('client')}
+          onToggle={() => toggle('client')}
+        >
+        {clientId ? (
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-[12px] text-muted">A saved client is chosen.</span>
             <button type="button" className="inv-filter" onClick={clearClient}>
               Clear
             </button>
-          ) : null}
-        </div>
-
-        <label className="mt-2 block">
-          <span className="admin-label">Find a saved client</span>
-          <input
-            className="admin-input"
-            value={query}
-            onChange={(event) => {
-              setQuery(event.target.value)
-              setShowMatches(true)
-            }}
-            onFocus={() => setShowMatches(true)}
-            placeholder="Type a name or a number"
-          />
-        </label>
-        {showMatches && matches.length > 0 ? (
-          <ul className="mt-1 overflow-hidden rounded-[6px] border border-line">
-            {matches.map((client) => (
-              <li key={client.id}>
-                <button
-                  type="button"
-                  className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-gold-wash"
-                  onClick={() => pickClient(client)}
-                >
-                  <span className="text-[13px] text-ink">{client.name}</span>
-                  <span className="text-[12px] text-muted">{client.phone}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        {clientsError ? (
-          <p className="mt-1 flex items-center gap-2 text-[12px] leading-4 text-ink">
-            {clientsError}
-            <button type="button" className="btn-line" onClick={() => setClientsTry((value) => value + 1)}>
-              Retry
-            </button>
-          </p>
-        ) : null}
-        {clientNote ? <p className="mt-1 text-[12px] leading-4 text-ink">{clientNote}</p> : null}
-        {showMatches && query.trim() && !clientsError && matches.length === 0 ? (
-          <p className="mt-1 text-[12px] text-muted">No saved client matches that. Filling the name below saves a new one.</p>
+          </div>
         ) : null}
 
         <div className="admin-grid mt-2">
@@ -1101,11 +1341,11 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
 
         <button
           type="button"
-          className="inv-filter mt-2"
+          className="inv-filter mt-3"
           onClick={() => setShowMore((value) => !value)}
           aria-expanded={showMore}
         >
-          {showMore ? 'Fewer client details' : 'More client details'}
+          {showMore ? 'Hide more about client' : 'More about client'}
         </button>
         {showMore ? (
           <div className="admin-grid mt-2">
@@ -1141,11 +1381,7 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
             </label>
             <label className="block">
               <span className="admin-label">How they heard about us</span>
-              <select
-                className="admin-input"
-                value={heardAbout}
-                onChange={(event) => setHeardAbout(event.target.value)}
-              >
+              <select className="admin-input" value={heardAbout} onChange={(event) => setHeardAbout(event.target.value)}>
                 <option value="">Not said</option>
                 {HEARD_ABOUT.map((choice) => (
                   <option key={choice} value={choice}>
@@ -1179,9 +1415,10 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
               />
             </label>
             <label className="block inv-line__wide">
-              <span className="admin-label">Short note about the client</span>
-              <input
+              <span className="admin-label">Bio</span>
+              <textarea
                 className="admin-input"
+                rows={3}
                 value={bio}
                 onChange={(event) => setBio(event.target.value)}
                 placeholder="Prefers weekend drop-offs"
@@ -1189,215 +1426,239 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
             </label>
           </div>
         ) : null}
-      </section>
+        </Row>
 
-      {/* 3 and 4. the lines: each one its own small card */}
-      <section className="app-card">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[15px] font-semibold text-ink">Lines</h3>
-          <button
-            type="button"
-            className="btn-line admin-small"
-            disabled={linesLocked}
-            onClick={() => setLines((current) => [...current, emptyLine()])}
-          >
-            <Icon name="plus" size={14} />
-            Add a line
-          </button>
-        </div>
+        <Row
+          title="Service lines"
+          required
+          value={`${expressCount > 0 ? `${expressCount} Express · ` : ''}${formatNaira(priced.subtotalKobo + priced.expressKobo)}`}
+          open={isOpen('lines')}
+          onToggle={() => toggle('lines')}
+        >
         {linesLocked ? (
-          <p className="mt-1 text-[12px] leading-5 text-muted">
+          <p className="mb-2 text-[12px] leading-5 text-muted">
             {moneyOn
               ? "A payment is confirmed on this invoice, so its lines are fixed. The client's details, the photos, the videos and the links can still be changed."
               : 'This invoice has been sent, so its lines are fixed. You can still sign it below.'}
           </p>
         ) : null}
-        {categoryNames.length === 0 || services.length === 0 ? (
-          <p className="mt-1 text-[12px] leading-5 text-muted">
-            Add a category or service in Settings → Services. Until then, type the item and the rate here.
-          </p>
-        ) : null}
-
-        <div className="mt-2 flex flex-col gap-2">
+        <div className="flex flex-col gap-2">
           {lines.map((line, index) => {
             const inCategory = line.category
               ? services.filter((service) => service.category === line.category)
               : services
             return (
-              <div key={line.id} className="inv-line">
-                <div className="inv-line__wide flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-semibold text-ink">Line {index + 1}</span>
-                  {lines.length > 1 && !linesLocked ? (
-                    <button
-                      type="button"
-                      className="inv-filter"
-                      onClick={() => setLines((current) => current.filter((item) => item.id !== line.id))}
-                    >
-                      Remove
-                    </button>
-                  ) : null}
-                </div>
-
-                <label className="block">
-                  <span className="admin-label">Service category</span>
-                  <select
-                    className="admin-input"
-                    disabled={linesLocked}
-                    value={line.category}
-                    onChange={(event) => {
-                      const category = event.target.value
-                      // Changing the category clears the service it no longer holds.
-                      const still = services.some(
-                        (service) => service.name === line.service && (!category || service.category === category),
-                      )
-                      patchLine(line.id, { category, service: still ? line.service : '' })
-                    }}
-                  >
-                    <option value="">{categoryNames.length ? 'Any category' : 'Add a category or service'}</option>
-                    {categoryNames.map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="block">
-                  <span className="admin-label">Service</span>
-                  <select
-                    className="admin-input"
-                    disabled={linesLocked}
-                    value={line.service}
-                    onChange={(event) => chooseService(line.id, event.target.value)}
-                  >
-                    <option value="">{inCategory.length ? 'Pick a service' : 'Add a service'}</option>
-                    {inCategory.map((service) => (
-                      <option key={service.id} value={service.name}>
-                        {service.name}
-                        {service.defaultRateKobo ? ` · ${formatNaira(service.defaultRateKobo)}` : ''}
-                      </option>
-                    ))}
-                    {inCategory.length && !inCategory.some((service) => service.name === line.service) && line.service ? (
-                      <option value={line.service}>{line.service}</option>
+              <div key={line.id} className={index > 0 ? 'border-t border-line pt-3' : ''}>
+                {lines.length > 1 ? (
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-semibold uppercase tracking-wide text-muted">Item {index + 1}</span>
+                    {!linesLocked ? (
+                      <button
+                        type="button"
+                        className="inv-filter"
+                        onClick={() => setLines((current) => current.filter((item) => item.id !== line.id))}
+                      >
+                        Remove
+                      </button>
                     ) : null}
-                  </select>
-                </label>
-
-                <label className="block inv-line__wide">
-                  <span className="admin-label">Item</span>
-                  <input
-                    className="admin-input"
-                    disabled={linesLocked}
-                    value={line.item}
-                    onChange={(event) => patchLine(line.id, { item: event.target.value })}
-                    placeholder={ITEM_PLACEHOLDER}
-                  />
-                </label>
-
-                <label className="block inv-line__wide">
-                  <span className="admin-label">Treatment Required</span>
-                  <input
-                    className="admin-input"
-                    disabled={linesLocked}
-                    value={line.description}
-                    onChange={(event) => patchLine(line.id, { description: event.target.value })}
-                    placeholder={DESCRIPTION_PLACEHOLDER}
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="admin-label">Quantity</span>
-                  <input
-                    className="admin-input"
-                    disabled={linesLocked}
-                    value={line.quantity}
-                    onChange={(event) => patchLine(line.id, { quantity: Number(event.target.value.replace(/[^0-9]/g, '')) || 1 })}
-                    inputMode="numeric"
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="admin-label">Rate (₦)</span>
-                  <input
-                    className="admin-input"
-                    disabled={linesLocked}
-                    value={toNaira(line.rateKobo)}
-                    onChange={(event) => patchLine(line.id, { rateKobo: toKobo(event.target.value) })}
-                    placeholder="0"
-                    inputMode="decimal"
-                  />
-                </label>
-
-                <div className="block">
-                  <span className="admin-label">Amount</span>
-                  <p className="text-[13px] font-semibold text-ink">{formatNaira(line.amountKobo)}</p>
-                </div>
-
-                <label className="flex items-center gap-2 self-end">
-                  <input
-                    type="checkbox"
-                    disabled={linesLocked}
-                    checked={line.notPaid}
-                    onChange={(event) => patchLine(line.id, { notPaid: event.target.checked })}
-                  />
-                  <span className="text-[12px] text-body">Not paid</span>
-                </label>
-
-                {mayUpload ? (
-                  <div className="inv-line__wide">
-                    <Attachments
-                      media={mediaFor(line.id)}
-                      onChange={(next) => setMedia((current) => ({ ...current, [line.id]: next }))}
-                      onError={setError}
-                      allowed={mayUpload}
-                      label={`Add item image — line ${index + 1} (camera or gallery)`}
-                    />
                   </div>
                 ) : null}
+                <div>
+                  <div className="inv-line">
+                    <label className="block">
+                      <span className="admin-label">Service category</span>
+                      <select
+                        className="admin-input"
+                        disabled={linesLocked}
+                        value={line.category}
+                        onChange={(event) => {
+                          const category = event.target.value
+                          const still = services.some(
+                            (service) => service.name === line.service && (!category || service.category === category),
+                          )
+                          patchLine(line.id, { category, service: still ? line.service : '' })
+                        }}
+                      >
+                        <option value="">{categoryNames.length ? 'Any category' : 'Add a category or service'}</option>
+                        {categoryNames.map((name) => (
+                          <option key={name} value={name}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="block">
+                      <span className="admin-label">Service</span>
+                      <select
+                        className="admin-input"
+                        disabled={linesLocked}
+                        value={line.service}
+                        onChange={(event) => chooseService(line.id, event.target.value)}
+                      >
+                        <option value="">{inCategory.length ? 'Pick a service' : 'Add a service'}</option>
+                        {inCategory.map((service) => (
+                          <option key={service.id} value={service.name}>
+                            {service.name}
+                            {service.defaultRateKobo ? ` · ${formatNaira(service.defaultRateKobo)}` : ''}
+                          </option>
+                        ))}
+                        {inCategory.length && !inCategory.some((service) => service.name === line.service) && line.service ? (
+                          <option value={line.service}>{line.service}</option>
+                        ) : null}
+                      </select>
+                    </label>
+
+                    <div className="inv-line__wide">
+                      <span className="admin-label">Service level</span>
+                      <div className="mt-1 flex flex-wrap gap-2">
+                        {(['standard', 'express'] as InvoiceSpeed[]).map((choice) => (
+                          <button
+                            key={choice}
+                            type="button"
+                            disabled={linesLocked}
+                            className={(line.speed ?? 'standard') === choice ? 'btn-dark admin-small' : 'btn-line admin-small'}
+                            aria-pressed={(line.speed ?? 'standard') === choice}
+                            onClick={() => patchLine(line.id, { speed: choice })}
+                          >
+                            {choice === 'standard' ? 'Standard' : 'Express'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {line.speed === 'express' ? (
+                      <>
+                        <label className="block">
+                          <span className="admin-label">Express days (optional)</span>
+                          <input
+                            className="admin-input"
+                            disabled={linesLocked}
+                            value={line.expressDays === undefined ? '' : String(line.expressDays)}
+                            onChange={(event) => {
+                              const digits = event.target.value.replace(/[^0-9]/g, '')
+                              patchLine(line.id, { expressDays: digits === '' ? undefined : Number(digits) })
+                            }}
+                            onBlur={() => patchLine(line.id, { expressDays: expressDaysOf(line.expressDays) })}
+                            inputMode="numeric"
+                            placeholder="1–365"
+                          />
+                        </label>
+                        <label className="block">
+                          <span className="admin-label">Express amount (₦, optional)</span>
+                          <input
+                            className="admin-input"
+                            disabled={linesLocked}
+                            value={toNaira(line.expressAmountKobo ?? 0)}
+                            onChange={(event) => patchLine(line.id, { expressAmountKobo: toKobo(event.target.value) || undefined })}
+                            placeholder="0"
+                            inputMode="decimal"
+                          />
+                        </label>
+                      </>
+                    ) : null}
+
+                    <label className="block inv-line__wide">
+                      <span className="admin-label">Item</span>
+                      <input
+                        className="admin-input"
+                        disabled={linesLocked}
+                        value={line.item}
+                        onChange={(event) => patchLine(line.id, { item: event.target.value })}
+                        placeholder={ITEM_PLACEHOLDER}
+                      />
+                    </label>
+
+                    <label className="block inv-line__wide">
+                      <span className="admin-label">Treatment Required</span>
+                      <input
+                        className="admin-input"
+                        disabled={linesLocked}
+                        value={line.description}
+                        onChange={(event) => patchLine(line.id, { description: event.target.value })}
+                        placeholder={DESCRIPTION_PLACEHOLDER}
+                      />
+                    </label>
+
+                    <label className="block">
+                      <span className="admin-label">Quantity</span>
+                      <input
+                        className="admin-input"
+                        disabled={linesLocked}
+                        value={line.quantity}
+                        onChange={(event) =>
+                          patchLine(line.id, { quantity: Number(event.target.value.replace(/[^0-9]/g, '')) || 1 })
+                        }
+                        inputMode="numeric"
+                      />
+                    </label>
+
+                    <label className="block">
+                      <span className="admin-label">Rate (₦)</span>
+                      <input
+                        className="admin-input"
+                        disabled={linesLocked}
+                        value={toNaira(line.rateKobo)}
+                        onChange={(event) => patchLine(line.id, { rateKobo: toKobo(event.target.value) })}
+                        placeholder="0"
+                        inputMode="decimal"
+                      />
+                    </label>
+
+                    <div className="block">
+                      <span className="admin-label">Amount</span>
+                      <p className="text-[13px] font-semibold text-ink">{formatNaira(line.amountKobo)}</p>
+                    </div>
+
+                    <label className="flex items-center gap-2 self-end">
+                      <input
+                        type="checkbox"
+                        disabled={linesLocked}
+                        checked={line.notPaid}
+                        onChange={(event) => patchLine(line.id, { notPaid: event.target.checked })}
+                      />
+                      <span className="text-[12px] text-body">Not paid</span>
+                    </label>
+
+                    {mayUpload ? (
+                      <div className="inv-line__wide">
+                        <Attachments
+                          media={mediaFor(line.id)}
+                          onChange={(next) => setMedia((current) => ({ ...current, [line.id]: next }))}
+                          onError={setError}
+                          allowed={mayUpload}
+                          label={`Attach image, video or link — line ${index + 1}`}
+                        />
+                      </div>
+                    ) : null}
+
+                  </div>
+                </div>
               </div>
             )
           })}
         </div>
-      </section>
 
-      {/* 5. photos of several items together */}
-      {mayUpload ? (
-        <section className="app-card">
-          <h3 className="text-[15px] font-semibold text-ink">Photos and links</h3>
-          <div className="mt-2">
-            <Attachments
-              media={groupMedia}
-              onChange={setGroupMedia}
-              onError={setError}
-              allowed={mayUpload}
-              label=""
-            />
-          </div>
-        </section>
-      ) : null}
+        <button
+          type="button"
+          className="btn-line admin-small mt-3"
+          disabled={linesLocked}
+          onClick={() => {
+            const fresh = emptyLine()
+            setLines((current) => [...current, { ...fresh, speed: 'standard' }])
+          }}
+        >
+          <Icon name="plus" size={14} />
+          Add a line
+        </button>
+        </Row>
 
-      {/* What is already on the invoice: a picture can be taken off it here. The file in the
-          Drive is never deleted — it stays there, exactly as the person asked. */}
-      {existing ? <PhotosBox invoiceNo={existing.number} editing /> : null}
-
-      {/* 6. totals */}
-      <section className="app-card">
-        <h3 className="text-[15px] font-semibold text-ink">Totals</h3>
-        <div className="mt-2 flex flex-col gap-2">
-          <div className="inv-money">
-            <span className="text-[13px] text-body">Lines total</span>
-            <span className="text-[13px] text-ink">{formatNaira(priced.subtotalKobo)}</span>
-          </div>
-          {/* PHASE 50, ITEM 2: the Express fee as its own line, just above the Total, and only
-              when an amount was actually entered. */}
-          {priced.expressKobo > 0 ? (
-            <div className="inv-money">
-              <span className="text-[13px] text-body">
-                Express fee{expressDays.trim() ? ` (${expressDays.trim()} days)` : ''}
-              </span>
-              <span className="text-[13px] text-ink">{formatNaira(priced.expressKobo)}</span>
-            </div>
-          ) : null}
+        <Row
+          title="Discount"
+          value={`(−) ${formatNaira(toKobo(discount))}`}
+          open={isOpen('discount')}
+          onToggle={() => toggle('discount')}
+        >
           <div className="admin-grid">
             <label className="block">
               <span className="admin-label">Discount (₦, optional)</span>
@@ -1419,28 +1680,19 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
               />
             </label>
           </div>
-          {toKobo(discount) > 0 ? (
-            <div className="inv-money">
-              <span className="text-[13px] text-body">Discount</span>
-              <span className="text-[13px] text-ink">− {formatNaira(toKobo(discount))}</span>
-            </div>
-          ) : null}
-          <div className="inv-money">
-            <span className="text-[13px] font-semibold text-ink">Total</span>
-            <span className="text-[15px] font-semibold text-ink">{formatNaira(priced.totalKobo)}</span>
-          </div>
-          {/* Amount paid and Balance are read-only text here and everywhere (point 5): the only
-              way either moves is a confirmed payment on the Payment card. */}
-          <div className="inv-money">
-            <span className="text-[13px] text-body">Amount paid</span>
-            <span className="text-[13px] text-ink">{formatNaira(paidNowKobo)}</span>
-          </div>
-          <div className="inv-money">
-            <span className="text-[13px] text-body">Balance</span>
-            <span className="text-[13px] text-ink">{formatNaira(balanceNowKobo)}</span>
-          </div>
-        </div>
+        </Row>
 
+        <div className="flex items-center justify-between bg-[#1c1c1c] px-4 py-3 text-white">
+          <span className="text-[15px] font-semibold">Total</span>
+          <span className="text-[15px] font-semibold">{formatNaira(priced.totalKobo)}</span>
+        </div>
+        <p className="px-4 py-2 text-[12px] leading-5 text-muted">
+          Lines {formatNaira(priced.subtotalKobo)}
+          {priced.expressKobo > 0
+            ? ` · Express service${commonExpressDays(lines) ? ` (${commonExpressDays(lines)} ${commonExpressDays(lines) === 1 ? 'day' : 'days'})` : ''} ${formatNaira(priced.expressKobo)}`
+            : ''}
+          {toKobo(discount) > 0 ? ` · Discount −${formatNaira(toKobo(discount))}` : ''}
+        </p>
         {anyNotPaid ? (
           <div className="mt-2 rounded-[6px] border border-line bg-cream px-3 py-2">
             <label className="block">
@@ -1453,90 +1705,135 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
               />
             </label>
             <label className="mt-2 flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={notPaidAgreed}
-                onChange={(event) => setNotPaidAgreed(event.target.checked)}
-              />
+              <input type="checkbox" checked={notPaidAgreed} onChange={(event) => setNotPaidAgreed(event.target.checked)} />
               <span className="text-[12px] leading-5 text-body">
                 The client agreed the rest of the balance stays outstanding.
               </span>
             </label>
           </div>
         ) : null}
-      </section>
 
-      {/* 7. service level, the note that prints, and the dates */}
-      <section className="app-card">
-        <h3 className="text-[15px] font-semibold text-ink">Service level and note</h3>
-        <div className="mt-2 flex flex-wrap gap-2">
-          {(['standard', 'express'] as InvoiceSpeed[]).map((choice) => (
-            <button
-              key={choice}
-              type="button"
-              className={speed === choice ? 'btn-dark admin-small' : 'btn-line admin-small'}
-              onClick={() => setSpeed(choice)}
-              aria-pressed={speed === choice}
-            >
-              {choice === 'standard' ? 'Standard' : 'Express'}
-            </button>
-          ))}
-        </div>
-        {/* PHASE 50, ITEM 1: the two Express boxes. They appear only while Express is chosen,
-            both are optional, and nothing here is ever required — Save and Save draft work with
-            them empty, and an empty box is stored as nothing at all. */}
-        {speed === 'express' ? (
-          <div className="admin-grid mt-2">
-            <label className="block">
-              <span className="admin-label">Express days (optional)</span>
-              <input
-                className="admin-input"
-                value={expressDays}
-                onChange={(event) => setExpressDays(event.target.value.replace(/[^0-9]/g, ''))}
-                /* PHASE 51, ITEM 1: the box is a whole number from 1 to 365, so what is left in it
-                   when the person moves on is exactly the number the invoice will carry — typing
-                   400 leaves 365, never a box that disagrees with the saved invoice. */
-                onBlur={() => {
-                  const days = expressDaysOf(expressDays)
-                  setExpressDays(days === undefined ? '' : String(days))
-                }}
-                inputMode="numeric"
-                min={1}
-                max={365}
-                step={1}
-                placeholder="1–365"
-              />
-            </label>
-            <label className="block">
-              <span className="admin-label">Express amount (₦, optional)</span>
-              <input
-                className="admin-input"
-                value={expressAmount}
-                onChange={(event) => setExpressAmount(event.target.value)}
-                placeholder="0"
-                inputMode="decimal"
-              />
-            </label>
-          </div>
+        {mayPay ? (
+          <Row
+            title="Payments"
+            value={payment.paid ? formatNaira(typedKobo) : existing && existing.paidKobo > 0 ? formatNaira(existing.paidKobo) : formatNaira(0)}
+            open={isOpen('payment')}
+            onToggle={() => toggle('payment')}
+          >
+            <div className="[&>*]:border-0 [&>*]:shadow-none">
+              <PaymentCard
+          facts={paymentFacts}
+          entry={{ ...payment, datePaid: payment.datePaid || todayInput() }}
+          invoiceNumber={existing?.number ?? ''}
+          onChange={(patch) => {
+            setError(null)
+            setPayment((current) => ({ ...current, ...patch }))
+          }}
+          toggleLabel="Paid"
+          note={
+            payment.paid
+              ? existing
+                ? 'Saving writes this payment onto the invoice it belongs to, and changes the invoice in the same save.'
+                : 'Saving writes the invoice and this payment together, under the one invoice number.'
+              : existing
+                ? 'Leave this off and the invoice is changed with no payment.'
+                : 'Leave this off and the invoice is saved unpaid, with no payment.'
+          }
+          mismatch={mismatch}
+          onConfirmAnyway={() => save(true)}
+          onGoBack={() => setMismatch(null)}
+        />
+            </div>
+          </Row>
         ) : null}
-        <div className="admin-grid mt-2">
-          <label className="block">
-            <span className="admin-label">Issued on</span>
-            <input
-              type="date"
-              className="admin-input"
-              value={issuedAt}
-              disabled={Boolean(existing)}
-              onChange={(event) => setIssuedAt(event.target.value)}
-            />
-          </label>
-          {/* No pick-up date field here when the invoice is created unpaid (point 7): the field
-              lives on the Payment card below, and only appears once a payment is confirmed. */}
+
+        {/* OLD INVOICE AND PICK-UP DATE: two plain rows, closed until tapped. */}
+        <Row
+          title="Pick-up date"
+          value={pickupShown ? formatDateDDMMYYYY(pickupShown) : 'Not set'}
+          open={isOpen('pickup')}
+          onToggle={() => toggle('pickup')}
+        >
+          {pickupMoves ? (
+            <>
+              <p className="mb-2 text-[12px] leading-5 text-muted">
+                {existing?.pickupDate
+                  ? `Pick-up date now: ${formatDateDDMMYYYY(existing.pickupDate)}. Choose a new date and say why; it is saved with the invoice.`
+                  : 'No pick-up date is set yet. Choose one; it is saved with the invoice.'}
+              </p>
+              <div className="admin-grid">
+                <label className="block">
+                  <span className="admin-label">{existing?.pickupDate ? 'New pick-up date' : 'Pick-up date'}</span>
+                  <input
+                    type="date"
+                    className="admin-input"
+                    value={pickupNew}
+                    disabled={!mayMovePickup}
+                    onChange={(event) => setPickupNew(event.target.value)}
+                  />
+                </label>
+                {existing?.pickupDate ? (
+                  <label className="block">
+                    <span className="admin-label">Why it moved</span>
+                    <input
+                      className="admin-input"
+                      value={pickupReason}
+                      onChange={(event) => setPickupReason(event.target.value)}
+                      placeholder="Client asked for more time"
+                    />
+                  </label>
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <>
+              <label className="block">
+                <span className="admin-label">Pick-up date</span>
+                <input
+                  type="date"
+                  className="admin-input"
+                  value={payment.pickupDate ?? ''}
+                  onChange={(event) => {
+                    setError(null)
+                    setPayment((current) => ({ ...current, pickupDate: event.target.value }))
+                  }}
+                />
+              </label>
+              <p className="mt-2 text-[12px] leading-5 text-muted">
+                {payment.paid
+                  ? 'This date is saved with the payment on this invoice.'
+                  : 'The pick-up date comes with a payment: record one under Payments and this date is kept with it.'}
+              </p>
+            </>
+          )}
+        </Row>
+      </div>
+      {/* The extras, as chips: each opens its own section below. */}
+      <div className="flex flex-wrap gap-2">
+        {mayUpload ? chip('attach', 'Attach image, video or link') : null}
+        {chip('note', notesTitle)}
+        {chip('preview', 'Preview')}
+        {maySignForOwner(user) ? chip('sign', 'Signature and Paid stamp') : null}
+      </div>
+
+      {mayUpload && isOpen('attach') ? (
+        <Panel title="Attach image, video or link" summary="" open onToggle={() => toggle('attach')}>
+          <Attachments media={groupMedia} onChange={setGroupMedia} onError={setError} allowed={mayUpload} label="" />
+          {existing ? (
+            <div className="mt-3">
+              <PhotosBox invoiceNo={existing.number} editing />
+            </div>
+          ) : null}
+        </Panel>
+      ) : null}
+      {!mayUpload && existing ? <PhotosBox invoiceNo={existing.number} editing /> : null}
+
+      {isOpen('note') ? (
+        <Panel title={notesTitle} summary="" open onToggle={() => toggle('note')}>
+        <div className="admin-grid">
           {offices.length > 1 ? (
             <label className="block">
               <span className="admin-label">Office</span>
-              {/* PHASE 43: an office picked here is the person's own choice, so from now on it
-                  wins over the selector at the top of the app. */}
               <select
                 className="admin-input"
                 value={officeId}
@@ -1559,52 +1856,67 @@ export function InvoiceCreate({ user, onSaved, onCancel, editing, onRestart, onS
               className="admin-input"
               rows={3}
               value={pleaseNote}
-              onChange={(event) => setPleaseNote(event.target.value)}
-              placeholder="Items not collected within 30 days may attract storage charges."
+              onChange={(event) => {
+                setNoteTouched(true)
+                setPleaseNote(event.target.value)
+              }}
+              placeholder={OWING_NOTE}
             />
           </label>
         </div>
-      </section>
-
-      {/* THE PAYMENT CARD (this task's points 1–3): below Totals, just above Save. Off by
-          default. With it on, the invoice and its first payment are written by the one Save. */}
-      {mayPay ? (
-        <PaymentCard
-          facts={paymentFacts}
-          entry={{ ...payment, datePaid: payment.datePaid || todayInput() }}
-          invoiceNumber={existing?.number ?? ''}
-          onChange={(patch) => {
-            setError(null)
-            setPayment((current) => ({ ...current, ...patch }))
-          }}
-          toggleLabel="Paid"
-          note={
-            payment.paid
-              ? existing
-                ? 'Saving writes this payment onto the invoice it belongs to, and changes the invoice in the same save.'
-                : 'Saving writes the invoice and this payment together, under the one invoice number.'
-              : existing
-                ? 'Leave this off and the invoice is changed with no payment.'
-                : 'Leave this off and the invoice is saved unpaid, with no payment.'
-          }
-          mismatch={mismatch}
-          onConfirmAnyway={() => save(true)}
-          onGoBack={() => setMismatch(null)}
-        />
+        </Panel>
       ) : null}
 
-      {/* THE OWNER'S SIGNATURE (this task, item 1): on a saved invoice, for the owner or an admin
-          only — an office user never sees this section in any view. Signing writes the signature and
-          nothing else, so it works on an invoice that is already paid or already sent. */}
-      {existing && maySignForOwner(user) ? (
-        <OwnerSignatureCard ref={signatureRef} invoiceId={existing.id} user={user} />
+      {isOpen('preview') ? (
+        <Panel title="Preview" summary="" open onToggle={() => toggle('preview')}>
+        <InvoiceCard
+          businessName={officeName}
+          number={existing ? existing.number : ''}
+          hideNumber={!existing}
+          note={pleaseNote}
+          date={issuedAt ? new Date(`${issuedAt}T09:00:00Z`).toISOString() : ''}
+          clientName={clientName}
+          clientPhone={clientPhone}
+          lines={lines.map((line) => ({
+            serial: line.serial,
+            service: line.service,
+            item: line.item,
+            quantity: line.quantity,
+            rateKobo: line.rateKobo,
+            amountKobo: line.amountKobo,
+            notPaid: line.notPaid,
+            express:
+              line.speed === 'express'
+                ? `Express${line.expressDays ? ` · ${line.expressDays} ${line.expressDays === 1 ? 'day' : 'days'}` : ''}${(line.expressAmountKobo ?? 0) > 0 ? ` · ${formatNaira(line.expressAmountKobo ?? 0)}` : ''}`
+                : undefined,
+          }))}
+          totalKobo={priced.totalKobo}
+          filled={Boolean(clientName.trim())}
+        />
+        </Panel>
+      ) : null}
+
+      {/* SIGNATURE AND PAID STAMP: owner and admin only, never drawn for an office user. The body
+          stays mounted while it is closed, so a drawing is never lost by closing it. */}
+      {maySignForOwner(user) ? (
+        <section className="app-card" style={isOpen('sign') ? undefined : { display: 'none' }}>
+          <h3 className="text-[15px] font-semibold text-ink">Signature and Paid stamp</h3>
+          <div className="mt-3 border-t border-line pt-3">
+            {existing ? (
+              <OwnerSignatureCard ref={signatureRef} invoiceId={existing.id} user={user} />
+            ) : (
+              <OwnerSignatureCard ref={signatureRef} invoiceId="" draft user={user} />
+            )}
+          </div>
+        </section>
       ) : null}
 
       {error ? (
         <p className="rounded-[6px] border border-danger bg-cream px-3 py-2 text-[13px] leading-5 text-ink">{error}</p>
       ) : null}
 
-      {/* 8. Save, pinned to the bottom however long the invoice gets */}
+      {/* Save, pinned to the bottom. It works whichever cards are open or empty: anything missing
+          opens its own card and says what it is. */}
       <div className="sticky bottom-0 flex items-center justify-between gap-2 border-t border-line bg-paper px-1 py-2">
         <div>
           <p className="text-[11px] uppercase tracking-wide text-muted">Total</p>

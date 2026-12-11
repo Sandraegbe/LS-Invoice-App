@@ -33,6 +33,7 @@ export type IconName =
   | 'settings'
   | 'plus'
   | 'picture'
+  | 'search'
 
 /** The inner markup of each icon, all inside a 20×20 box, stroked and never filled. */
 const PATHS: Record<IconName, string> = {
@@ -64,6 +65,8 @@ const PATHS: Record<IconName, string> = {
   settings:
     '<circle cx="10" cy="10" r="2.6"/><path d="M10 2.6v2.1M10 15.3v2.1M3.6 6.9l1.8 1M14.6 12.1l1.8 1M16.4 6.9l-1.8 1M5.4 12.1l-1.8 1"/>',
   plus: '<path d="M10 4.5v11M4.5 10h11"/>',
+  // ITEM 8 — the magnifier every search box shows on its left.
+  search: '<circle cx="9" cy="9" r="5.2"/><path d="M12.9 12.9L17 17"/>',
   picture:
     '<rect x="2.8" y="4.2" width="14.4" height="11.6" rx="2"/><circle cx="7.4" cy="8.2" r="1.4"/><path d="M3.6 14.2l4.2-3.6 3 2.6 2.4-2 3.2 3"/>',
 }

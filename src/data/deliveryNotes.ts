@@ -17,7 +17,7 @@
 import { nowIso } from '../lib/id'
 import { readSettings } from './settings'
 import { buildDeliveryNotePdf, deliveryNoteFileName } from '../lib/deliveryNote'
-import { markDeliveryNoteSent, type Invoice, type InvoiceLine } from './invoices'
+import { markDeliveryNoteSent, treatActive, type Invoice, type InvoiceLine } from './invoices'
 import { enqueueBlob, type SyncJob } from './sync'
 import { lineNameOf, speedLabel } from './pickup'
 
@@ -89,7 +89,7 @@ export interface NoteItem {
 /** What is leaving the workshop on one invoice: the lines collected, never a line marked not paid. */
 export function collectedItems(invoice: Invoice): NoteItem[] {
   return invoice.lines
-    .filter((line: InvoiceLine) => !line.notPaid && (line.pickupStatus ?? 'in-office') === 'collected')
+    .filter((line: InvoiceLine) => (!line.notPaid || treatActive(invoice)) && (line.pickupStatus ?? 'in-office') === 'collected')
     .map((line) => ({
       serial: line.serial || '',
       item: lineNameOf(line),

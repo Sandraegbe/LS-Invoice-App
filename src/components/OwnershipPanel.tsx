@@ -3,9 +3,21 @@ import { InviteLinkBox } from './InviteLinkBox'
 // PHASE 51, ITEMS 2, 3 AND 5 — the waiting list and the invite form, on this page too.
 import { InviteSomeone, WaitingForAccess } from './AccessPanels'
 import { Icon } from './Icon'
-import { listPeopleStrict, removePerson, setPersonRole, signedInUid, type Person } from '../data/people'
-import { readOwnership, transferOwnershipTo, type OwnershipRecord } from '../data/ownership'
-import { listInvitesInDb, writeReason, type StaffInvite } from '../data/staff'
+import {
+  listPeopleStrict,
+  removePerson,
+  setPersonRole,
+  signedInUid,
+  watchPeopleStrict,
+  type Person,
+} from '../data/people'
+import {
+  readOwnership,
+  transferOwnershipTo,
+  watchOwnership,
+  type OwnershipRecord,
+} from '../data/ownership'
+import { listInvitesInDb, watchInvitesInDb, writeReason, type StaffInvite } from '../data/staff'
 import { writeAudit, type AuditAction } from '../data/audit'
 import { confirmIdentity, ownerSignInMethod, type SignedInUser } from '../data/auth'
 
@@ -86,6 +98,41 @@ export function OwnershipPanel({ user, onBack }: OwnershipPanelProps) {
     })()
     return () => {
       live = false
+    }
+  }, [user.orgId])
+
+  /*
+   * ITEM 18 — and the three lists on this screen are live: the people, the invites still waiting to be
+   * signed in with, and the ownership record. The hand-over therefore always offers the person list as
+   * it is now, never as it was when the screen opened.
+   */
+  useEffect(() => {
+    let live = true
+    const stops: Array<() => void> = []
+    void (async () => {
+      try {
+        const stopPeople = await watchPeopleStrict(user.orgId, (found) => {
+          if (live) setPeople(found)
+        })
+        if (!live) stopPeople()
+        else stops.push(stopPeople)
+        const stopInvites = await watchInvitesInDb(user.orgId, (found) => {
+          if (live) setWaitingInvites(found.filter((invite) => !invite.clearedAt))
+        })
+        if (!live) stopInvites()
+        else stops.push(stopInvites)
+        const stopRecord = await watchOwnership((found) => {
+          if (live) setRecord(found)
+        })
+        if (!live) stopRecord()
+        else stops.push(stopRecord)
+      } catch {
+        /* no listener: everything the read above found stays exactly as it is */
+      }
+    })()
+    return () => {
+      live = false
+      for (const stop of stops) stop()
     }
   }, [user.orgId])
 

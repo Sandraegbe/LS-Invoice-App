@@ -22,13 +22,22 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { SignPad, clearSignStrokes, type SignActions } from './SignPad'
+import { SearchBox } from './SearchBox'
+import { PeriodPicker, inPeriod, isRecent } from './PeriodPicker'
+import { StaffWork } from './StaffWork'
+import { Fold } from './Fold'
+import { formatNaira } from '../lib/format'
 import {
   bookShipmentWork,
+  byRaisedNewestFirst,
   listInvoices,
+  markSent,
   savePickupCollection,
+  sendBlockers,
   setLineAssignees,
   setLineShipment,
   setWorkApproved,
+  treatTag,
   useInvoicesVersion,
   type Invoice,
   type InvoiceLine,
@@ -58,13 +67,17 @@ import {
   ymd,
   type ShipmentRecord,
 } from '../data/shipments'
+import { createFreeCheck } from '../data/paymentChecks'
 import { listJobs, statusWord, subscribeSync, type SyncJob } from '../data/sync'
-import { sendDeliveryNote } from '../data/deliveryNotes'
+import { sendDeliveryNote, collectedItems, invoiceReleasedBy } from '../data/deliveryNotes'
+import { buildDeliveryNotePdf } from '../lib/deliveryNote'
+import { readSettings } from '../data/settings'
 import { queuePickupRecords } from '../data/pickupRecords'
 import { writeAudit } from '../data/audit'
 import { SectionBoundary } from './SectionBoundary'
+import { invoicePdfBlob } from './InvoiceFiles'
 import { dayOf } from '../data/records'
-import { lineNameOf, pickupLabel, pickupStatusOf, speedLabel, PICKUP_STATUSES, type PickupStatus } from '../data/pickup'
+import { lineNameOf, pickupLabel, pickupStatusOf, speedLabel, type PickupStatus } from '../data/pickup'
 import {
   addSavedName,
   assigneesLabel,
@@ -102,6 +115,9 @@ interface Props {
 }
 
 const SMALL = 'text-[12px] leading-5 text-muted'
+/** The pressed look every button of this kind has: black with white words. */
+const BLACK = { background: '#000', color: '#fff', borderColor: '#000' }
+const WHITE = { color: '#fff' }
 const PANEL = 'rounded-md border border-line bg-white p-3 space-y-2'
 
 /**
@@ -114,9 +130,24 @@ const PANEL = 'rounded-md border border-line bg-white p-3 space-y-2'
  */
 function shippedSentence(invoice: Invoice, ship: ShipmentRecord): string {
   const office = ship.destinationOfficeName || 'the other sub account'
+  const back = ship.originOfficeName || 'this office'
   const day = ship.shippedAt ? dayOf(ship.shippedAt) : ''
   const level = ship.item?.serviceLevel ? serviceLevelWord(ship.item) : speedLabel(invoice.speed)
   const pickup = pickupDayWord(ship.item) || invoice.pickupDate || ''
+  /*
+   * STEP 0, ITEM 12 — THE SENTENCE FOLLOWS THE SHIPMENT'S REAL STATUS.
+   *
+   * Every word below is read from the shipment document itself (its status, its offices, its dates),
+   * never from a sentence saved when the shipment was made, so a line that has come back cannot keep
+   * saying "Shipped to …" for ever. Received items say where they are now — back at this office.
+   */
+  if (ship.status === 'received') {
+    const home = ship.receivedAt ? dayOf(ship.receivedAt) : ''
+    return `Back at ${back}${home ? ` on ${home}` : ''}, received after work at ${office}.`
+  }
+  if (ship.status === 'shipped-back') {
+    return `On its way back from ${office}, shipped there on ${day || 'a day not recorded'}, ${level}.`
+  }
   return `Shipped to ${office} on ${day || 'a day not recorded'}, ${level}, estimated pick-up ${dayWordOf(pickup) || 'Not set'}.`
 }
 
@@ -216,8 +247,11 @@ function AssignedSection({
   })
 
   const rows = assignedRows(invoices)
+  /** The year and month being looked at ('all' is every date). */
+  const [period, setPeriod] = useState('all')
   const needle = place.filter.trim().toLowerCase()
   const shown = rows.filter((row) => {
+    if (!inPeriod(row.invoice.issuedAt, period)) return false
     if (!needle) return true
     const haystack = [
       row.invoice.clientName,
@@ -233,6 +267,17 @@ function AssignedSection({
     return haystack.includes(needle)
   })
 
+  /** Which of the three tabs is showing: invoices being worked on, invoices waiting for staff, or the saved names. */
+  /** The saved name pressed under Cobblers & Technicians, whose items are listed. */
+  const [staffPick, setStaffPick] = useState('')
+  const [tab, setTab] = useState<'' | 'work' | 'pending' | 'saved' | 'shipped'>('')
+
+  /** Every name already on an item here, so a person assigned earlier is on the saved list too. */
+  const assignedNames = Array.from(
+    new Set(rows.flatMap((row) => assigneesOf(row.line).map((person) => person.name.trim()).filter(Boolean))),
+  )
+  const staffList = [...names, ...assignedNames.filter((name) => !names.some((saved) => saved.toLowerCase() === name.toLowerCase()))]
+
   const byInvoice = shown.reduce<Record<string, WorkRow[]>>((groups, row) => {
     const key = row.invoice.id
     groups[key] = [...(groups[key] ?? []), row]
@@ -242,6 +287,19 @@ function AssignedSection({
   function keepPlace(patch: Partial<typeof place>) {
     setPlace(writePlace('assigned', patch))
   }
+
+  /** An invoice is pending while any of its lines that is still here has nobody on it. */
+  const isPending = (group: WorkRow[]) =>
+    group.some((row) => !shipOf(row) && assigneesOf(row.line).length === 0)
+  const visibleGroups =
+    tab === 'saved' || tab === 'shipped' || (tab === '' && !needle && period === 'all')
+      ? []
+      : Object.entries(byInvoice).filter(([, group]) => {
+          if (tab === '') return true
+          if (tab === 'pending') return isPending(group)
+          // Finished work older than two months stays out of sight until it is searched for or a month is picked.
+          return !isPending(group) && (!(!needle && period === 'all') || isRecent(group[0].invoice.issuedAt, 60))
+        })
 
   /* ------------------------------------------------------------------ PHASE 34: the six presses
      Every one of them: writes the shipment (who and when travel with it), writes a Shipping update
@@ -448,8 +506,42 @@ function AssignedSection({
 
   return (
     <div className="space-y-4">
-      {/* PHASE 38, ITEM 3 — the search box and the line count are gone from this section. The list
-          below is unchanged: same rows, same order, same switches. */}
+      {/* ITEM 8 — the search box is back on this section, at the top of the content above the list,
+          and it filters as you type without ever leaving the box. PHASE 38 had removed it; the
+          person wants one on Assigned, Pickup and Demurrage alike. */}
+      <SearchBox
+        value={place.filter}
+        onChange={(next) => keepPlace({ filter: next })}
+        placeholder="Search assigned"
+        count={needle ? shown.length : undefined}
+      />
+      <div className="flex justify-center">
+        <div className="inline-flex flex-wrap justify-center" role="tablist">
+          {(
+            [
+              ['work', 'Assigned'],
+              ['pending', 'To Assign'],
+              ['saved', 'Cobblers & Technicians'],
+              ['shipped', 'Items from Other Office'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              className={`rounded-none border border-line px-3 py-2 text-[13px] font-semibold ${
+                tab === id ? 'bg-black text-white' : 'bg-white text-ink'
+              }`}
+              style={{ borderRadius: 0 }}
+              onClick={() => setTab(tab === id ? '' : id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <PeriodPicker value={period} onChange={setPeriod} days={rows.map((row) => row.invoice.issuedAt)} />
       {error ? <p className="form-error">{error}</p> : null}
       {notice ? <p className="text-[13px] text-ink-soft">{notice}</p> : null}
       {shipProblem ? (
@@ -479,37 +571,47 @@ function AssignedSection({
         />
       ) : null}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && tab !== '' ? (
         <p className={SMALL}>
-          No invoice is ready to work on yet. One appears here when nothing is owed on it, or when a payment has
-          been confirmed and the client has agreed to complete payment on the pick-up date.
+          No invoice is ready to work on yet.
         </p>
       ) : null}
 
-      {Object.entries(byInvoice).map(([invoiceId, group]) => {
+      {rows.length > 0 && (tab === 'work' || tab === 'pending') && visibleGroups.length === 0 ? (
+        <p className={SMALL}>{tab === 'pending' ? 'Nothing is waiting to be assigned.' : 'No invoice has been fully assigned yet.'}</p>
+      ) : null}
+
+      {visibleGroups.map(([invoiceId, group]) => {
         const invoice = group[0].invoice
         const open = openId === invoiceId
         return (
           <div key={invoiceId} className={PANEL}>
-            <header className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="btn-line admin-small"
-                aria-expanded={open}
-                onClick={() => {
-                  const next = open ? '' : invoiceId
-                  setOpenId(next)
-                  keepPlace({ openId: next })
-                }}
-              >
-                {invoice.number}
-              </button>
-              <strong className="text-[14px]">{invoice.clientName || 'Client'}</strong>
-              <span className="tag">{speedLabel(invoice.speed)}</span>
-              <span className={SMALL}>{invoice.officeName || 'This office'}</span>
-              <span className={SMALL}>raised {dayOf(invoice.issuedAt)}</span>
-            </header>
+            <button
+              type="button"
+              className="flex w-full items-start justify-between gap-2 text-left"
+              aria-expanded={open}
+              onClick={() => {
+                const next = open ? '' : invoiceId
+                setOpenId(next)
+                keepPlace({ openId: next })
+              }}
+            >
+              <span className="min-w-0">
+                <strong className="block truncate text-[14px]">{invoice.clientName || 'Client'}</strong>
+                <span className={SMALL}>
+                  {invoice.number}
+                  {treatTag(invoice) ? ` · ${treatTag(invoice)}` : ''}
+                </span>
+              </span>
+              <span className="shrink-0 text-right">
+                <span className="block text-[12px] text-muted">
+                  {group.length} {group.length === 1 ? 'item' : 'items'} · {dayOf(invoice.issuedAt)}
+                </span>
+                <span className="text-[12px] text-muted">{open ? 'Close' : 'Open'}</span>
+              </span>
+            </button>
 
+            {open ? (
             <ul className="space-y-2">
               {group.map((row) => {
                 const key = `${invoice.id}:${row.line.id}`
@@ -740,6 +842,7 @@ function AssignedSection({
                 )
               })}
             </ul>
+            ) : null}
 
             {open ? (
               <div className="rounded-md bg-cream/60 p-2 space-y-1">
@@ -760,32 +863,44 @@ function AssignedSection({
         )
       })}
 
-      <ShippedInSection
-        ships={ships}
-        roster={roster}
-        viewer={viewer}
-        orgId={orgId}
-        officeKey={officeKey}
-        onChanged={onChanged}
-        onRefresh={() => setShips(listShipments(orgId))}
-      />
+      {tab === 'shipped' ? (
+        <ShippedInSection
+          ships={ships}
+          invoices={invoices}
+          roster={roster}
+          viewer={viewer}
+          orgId={orgId}
+          officeKey={officeKey}
+          onChanged={onChanged}
+          onRefresh={() => setShips(listShipments(orgId))}
+        />
+      ) : null}
 
-      <div className={PANEL}>
-        <h3 className="text-[14px] font-semibold">Saved Cobblers and Technicians</h3>
-        {names.length === 0 ? <p className={SMALL}>No name has been typed in yet.</p> : null}
-        <ul className="flex flex-wrap gap-2">
-          {names.map((name) => (
-            <li key={name} className="tag gap-1">
-              <span>{name}</span>
-              {viewer.role === 'admin' ? (
-                <button type="button" className="text-[12px] leading-none underline" onClick={() => forgetName(name)}>
-                  Remove
+      {tab === 'saved' ? (
+        <div className="space-y-3">
+          <ul className="flex flex-wrap gap-2">
+            {staffList.map((name) => (
+              <li key={name} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  className="btn-line admin-small"
+                  aria-pressed={staffPick === name}
+                  style={staffPick === name ? { background: '#000', color: '#fff', borderColor: '#000' } : undefined}
+                  onClick={() => setStaffPick(staffPick === name ? '' : name)}
+                >
+                  {name}
                 </button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      </div>
+                {!assignedNames.some((item) => item.toLowerCase() === name.toLowerCase()) ? (
+                  <button type="button" className="text-[12px] leading-none underline" onClick={() => forgetName(name)}>
+                    Remove
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+          {staffPick ? <StaffWork orgId={orgId} name={staffPick} period={period} needle={needle} /> : null}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -798,8 +913,23 @@ function AssignedSection({
  * quantity. No client name, no phone, no price, no payment and no picture is here because none of
  * them is in the shipment document.
  */
+/**
+ * THIS TASK, ITEM 7 — whose item it is, on every shipping card in every state.
+ *
+ * The name is copied onto the shipped item when it leaves (STEP 0, ITEM 13), but a shipment saved
+ * before that carries only the line, so the invoice it belongs to is asked for the client's name.
+ * Only when neither knows does the card fall back to the word "Client".
+ */
+function clientNameOf(shipment: ShipmentRecord, invoices: Invoice[]): string {
+  const typed = (shipment.item.customerName || '').trim()
+  if (typed) return typed
+  const invoice = invoices.find((row) => row.id === shipment.invoiceId)
+  return (invoice?.clientName || '').trim() || 'Client'
+}
+
 function ShippedInSection({
   ships,
+  invoices,
   roster,
   viewer,
   orgId,
@@ -808,6 +938,7 @@ function ShippedInSection({
   onRefresh,
 }: {
   ships: ShipmentRecord[]
+  invoices: Invoice[]
   roster: { email: string; name: string }[]
   viewer: Viewer
   orgId: string
@@ -822,14 +953,16 @@ function ShippedInSection({
   const [history, setHistory] = useState(false)
   const [typedHere, setTypedHere] = useState<Record<string, string>>(() => readPlace('assigned').typed)
 
+  // In "All offices" there is no one office, so every shipment of the business is listed.
+  const everywhere = viewer.role === 'admin' && !currentOfficeId()
   const waited = ships.filter(
     (shipment) =>
-      shipment.destinationOfficeId === mine &&
+      (everywhere || shipment.destinationOfficeId === mine) &&
       (shipment.status === 'shipped' || shipment.status === 'work-finished'),
   )
   const gone = ships.filter(
     (shipment) =>
-      shipment.destinationOfficeId === mine &&
+      (everywhere || shipment.destinationOfficeId === mine) &&
       (shipment.status === 'shipped-back' || shipment.status === 'received'),
   )
 
@@ -928,20 +1061,13 @@ function ShippedInSection({
     })
   }
 
-  if (waited.length === 0 && gone.length === 0) return null
+  if (waited.length === 0 && gone.length === 0) return <p className={SMALL}>Nothing has been sent here from other offices.</p>
 
   return (
     <div className={PANEL}>
-      <h3 className="text-[14px] font-semibold">Shipped in items</h3>
-      <p className={SMALL}>
-        Sent here by another sub account. Its staff work on it, Work approved is turned on when the
-        work is done, and then it goes back.
-      </p>
-
+      <div className="space-y-2">
       {error ? <p className="form-error">{error}</p> : null}
       {notice ? <p className="text-[13px] text-ink-soft">{notice}</p> : null}
-
-      {waited.length === 0 ? <p className={SMALL}>Nothing has been sent here right now.</p> : null}
 
       <ul className="space-y-2">
         {waited.map((shipment) => {
@@ -950,8 +1076,10 @@ function ShippedInSection({
           return (
             <li key={shipment.id} className="border-t border-line pt-2 space-y-1">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <strong className="text-[13px]">{shipment.item.itemName}</strong>
+                {/* THIS TASK, ITEM 7: whose item it is comes first, on every card and in every state. */}
+                <strong className="text-[13px]">{clientNameOf(shipment, invoices)}</strong>
                 <span className="tag">{shipment.invoiceNo}</span>
+                <span className="text-[13px]">{shipment.item.itemName}</span>
                 <span className={SMALL}>{shipment.item.service || 'Service not named'}</span>
                 <span className={SMALL}>{shipment.item.serviceCategory || 'Category not named'}</span>
                 <span className={SMALL}>qty {shipment.item.quantity || 0}</span>
@@ -974,6 +1102,7 @@ function ShippedInSection({
               <p className={SMALL}>
                 {shipmentStatusLabel(shipment.status)} — {shipment.shippedBy || 'someone'}
                 {shipment.shippedAt ? ` on ${dayOf(shipment.shippedAt)}` : ''}
+                {everywhere ? ` · ${shipment.originOfficeName} to ${shipment.destinationOfficeName}` : ''}
               </p>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1076,6 +1205,19 @@ function ShippedInSection({
                       }`
                     : 'off'}
                 </span>
+                {/* STEP 0, ITEM 10: the way back from a press made by mistake. It sits beside the
+                    switch that made it, is only drawn where there is an approval to undo (and the
+                    item has not gone home yet), and puts the item straight back to "off". */}
+                {shipment.status === 'work-finished' ? (
+                  <button
+                    type="button"
+                    className="btn-line admin-small"
+                    disabled={busy === shipment.id}
+                    onClick={() => void pressFinished(shipment, false)}
+                  >
+                    Undo approval
+                  </button>
+                ) : null}
                 {shipment.status === 'work-finished' ? (
                   <button
                     type="button"
@@ -1101,6 +1243,7 @@ function ShippedInSection({
             <ul className="space-y-1">
               {gone.map((shipment) => (
                 <li key={shipment.id} className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px]">{clientNameOf(shipment, invoices)}</span>
                   <span className="text-[13px]">{shipment.item.itemName}</span>
                   <span className="tag">{shipment.invoiceNo}</span>
                   <span className={SMALL}>
@@ -1119,6 +1262,7 @@ function ShippedInSection({
           ) : null}
         </div>
       ) : null}
+      </div>
     </div>
   )
 }
@@ -1143,12 +1287,14 @@ interface PickupForm {
    * any day may be put in it: nothing on this screen limits it, corrects it or refuses it.
    */
   collectedOn: string
+  /** The handover box: what to remember about an unpaid balance. Empty means nothing was ticked. */
+  balance: '' | 'received' | 'free' | 'unconfirmed'
   /** The drawing as it stands right now. The pad keeps the ink, so it is not part of the draft. */
   drawn: string
 }
 
 /** What one form looks like once written down: the words, and never the picture. */
-type SavedPickupForm = Omit<PickupForm, 'drawn'>
+type SavedPickupForm = Omit<PickupForm, 'drawn' | 'balance'> & { balance?: PickupForm['balance'] }
 
 /**
  * The draft as it is stored on the device. `openId`, `collector`, `collectedFor`, `feedback` and
@@ -1178,7 +1324,18 @@ function padKey(key: string): string {
 
 /** A form as it starts: an empty collection, dated today. */
 function blankForm(): PickupForm {
-  return { collector: '', collectedFor: '', feedback: '', extras: {}, collectedOn: todayDay(), drawn: '' }
+  return { collector: '', collectedFor: '', feedback: '', extras: {}, collectedOn: todayDay(), balance: '', drawn: '' }
+}
+
+/** The three ticks of the handover box, in their own short words. */
+const BALANCE_WORDS: Record<Exclude<PickupForm['balance'], ''>, string> = {
+  received: 'Paid, invoice not made yet',
+  free: 'Discounted or free',
+  unconfirmed: 'Paid, not confirmed yet',
+}
+
+function balanceOf(value: unknown): PickupForm['balance'] {
+  return value === 'received' || value === 'free' || value === 'unconfirmed' ? value : ''
 }
 
 /** A choice this build understands, and no other: an unknown value is no choice at all. */
@@ -1192,6 +1349,7 @@ function touched(form: SavedPickupForm): boolean {
     form.collector.trim() !== '' ||
     form.feedback.trim() !== '' ||
     form.collectedFor !== '' ||
+    balanceOf(form.balance) !== '' ||
     Object.values(form.extras ?? {}).some((on) => on === true)
   )
 }
@@ -1206,6 +1364,7 @@ function savedOf(list: Record<string, PickupForm>): Record<string, SavedPickupFo
       feedback: form.feedback,
       extras: form.extras,
       collectedOn: form.collectedOn,
+      balance: form.balance,
     }
   }
   return out
@@ -1221,6 +1380,7 @@ function bringBack(saved: SavedPickupForms): Record<string, PickupForm> {
       feedback: form.feedback ?? '',
       extras: form.extras ?? {},
       collectedOn: form.collectedOn || todayDay(),
+      balance: balanceOf(form.balance),
       drawn: readSign(padKey(key)),
     }
   }
@@ -1235,6 +1395,7 @@ function bringBack(saved: SavedPickupForms): Record<string, PickupForm> {
       feedback: saved.feedback ?? '',
       extras: saved.extras ?? {},
       collectedOn: todayDay(),
+      balance: '',
       drawn: readSign('pickup'),
     }
   }
@@ -1255,6 +1416,7 @@ function PickupSection({
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [waNote, setWaNote] = useState('')
   const [jobs, setJobs] = useState<SyncJob[]>(() => listJobs())
 
   /* -------------------------------------------------- PHASE 34, item 4: items on their way back
@@ -1282,7 +1444,17 @@ function PickupSection({
   /** The collection being saved right now, so only that card says "Saving…". */
   const [saving, setSaving] = useState('')
   /** PHASE 61, PART A, ITEM 3: which of the three figures has been opened, if any. */
-  const [openFigure, setOpenFigure] = useState<PickupStatus | ''>('')
+  const [openFigure, setOpenFigure] = useState<PickupStatus | 'all' | ''>('')
+  /** The Unpaid balance button, beside Ready: lists the items whose invoice still has a balance. */
+  const [unpaidOpen, setUnpaidOpen] = useState(false)
+  /** The rows of an opened figure whose details are showing. */
+  const [rowOpen, setRowOpen] = useState<Record<string, boolean>>({})
+  /** ITEM 8: what is typed in Pickup's search box. Kept in memory and never reset by a read. */
+  const [pickupFind, setPickupFind] = useState('')
+  /** The year and month being looked at in Pickup ('all' is every date). */
+  const [pickupPeriod, setPickupPeriod] = useState('all')
+  /** Cards opened just to look at, with no collection started. */
+  const [peek, setPeek] = useState<Record<string, boolean>>({})
   /** Clear and Undo last stroke, one per open pad, so each card works on its own drawing. */
   const pads = useRef<Record<string, SignActions | null>>({})
   /** The person handing the item over is the one signed in, so the form does not ask again. */
@@ -1336,10 +1508,48 @@ function PickupSection({
   const countedRows = invoices
     .filter(qualifies)
     .flatMap((invoice) => paidLines(invoice).map((line) => ({ invoice, line, place: placeOf(line) })))
+    .filter((row) => row.place !== 'in-office')
+
+  /* ITEM 8 — PICKUP'S OWN SEARCH. The same words as the rows themselves: the invoice number, the
+     client, the serial and the item, whoever is on it, and the state it is in. It filters as the
+     person types and never touches the three figure cards above, which count the whole section. */
+  const pickupNeedle = pickupFind.trim().toLowerCase()
+  /** Nothing is listed until a button is pressed or something is typed in the search box. */
+  const pickupBlank = !openFigure && !unpaidOpen && !pickupNeedle && pickupPeriod === 'all'
+  const matchesPickup = (row: { invoice: Invoice; line: InvoiceLine; place: PickupStatus }) => {
+    if (!pickupNeedle) return true
+    return [
+      row.invoice.number,
+      row.invoice.clientName,
+      row.line.serial,
+      lineNameOf(row.line),
+      row.line.description,
+      assigneesLabel(row.line),
+      row.place === 'collected' ? 'collected' : row.place === 'ready' ? 'ready' : 'in office',
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(pickupNeedle)
+  }
   const awayRows = countedRows.filter((row) => away.has(row.line.id))
-  const hereRows = countedRows.filter((row) => !away.has(row.line.id))
+  /** The date an item is filed under: the day it was collected, or the day its work was approved. */
+  const pickupDay = (invoice: Invoice, line: InvoiceLine, where: PickupStatus) =>
+    (where === 'collected' ? invoice.pickupSignature?.at : line.workApprovedAt) || invoice.issuedAt
+  /** Collected items older than two months stay out of sight until they are searched for or a month is picked. */
+  const oldHidden = !pickupNeedle && pickupPeriod === 'all'
+  const hereRows = countedRows.filter(
+    (row) =>
+      !away.has(row.line.id) &&
+      inPeriod(pickupDay(row.invoice, row.line, row.place), pickupPeriod) &&
+      !(oldHidden && row.place === 'collected' && !isRecent(pickupDay(row.invoice, row.line, row.place), 60)),
+  )
   /** The rows one figure counts, in the order the cards are listed. */
-  const figureOf = (where: PickupStatus) => hereRows.filter((row) => row.place === where)
+  const figureOf = (where: PickupStatus | 'all') =>
+    where === 'all' ? hereRows : hereRows.filter((row) => row.place === where)
+  /** Items, in any place, whose invoice still has something owed. */
+  const unpaidRows = hereRows.filter((row) => (row.invoice.balanceKobo || 0) > 0)
+  /** What the list underneath shows once the search box has had its say. */
+  const pickupShown = hereRows.filter(matchesPickup)
 
   function retryReturns() {
     setReturnsProblem(null)
@@ -1429,17 +1639,39 @@ function PickupSection({
    */
   const cards = invoices
     .flatMap((invoice) => waitingLines(invoice).filter(atHome).map((line) => ({ invoice, line })))
+    .filter((card) => placeOf(card.line) !== 'in-office')
     .sort((left, right) => {
-      const byClient = (left.invoice.clientName || 'Client').localeCompare(right.invoice.clientName || 'Client')
-      if (byClient !== 0) return byClient
-      const byNumber = left.invoice.number.localeCompare(right.invoice.number)
-      if (byNumber !== 0) return byNumber
+      // ITEM 7: newest first, on the invoice's own day and then on when it was raised — the same
+      // order as Assigned, Pickup and every other list. This used to sort by client name.
+      const byDate = byRaisedNewestFirst(left.invoice, right.invoice)
+      if (byDate !== 0) return byDate
       return lineNameOf(left.line).localeCompare(lineNameOf(right.line))
     })
 
   function cardKey(card: { invoice: Invoice; line: InvoiceLine }): string {
     return `${card.invoice.id}:${card.line.id}`
   }
+
+  /**
+   * ITEM 8 — what Pickup actually lists once the search box has had its say. The three figures keep
+   * counting the whole section; only the list underneath narrows, which is what a search is for.
+   */
+  const pickupCards = pickupNeedle
+    ? cards.filter((card) =>
+        [
+          card.invoice.number,
+          card.invoice.clientName,
+          card.line.serial,
+          lineNameOf(card.line),
+          card.line.description,
+          assigneesLabel(card.line),
+          pickupLabel(placeOf(card.line)),
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(pickupNeedle),
+      )
+    : cards
 
   /** One collection's form, or the blank one it would start from. */
   function formOf(key: string): PickupForm {
@@ -1501,7 +1733,7 @@ function PickupSection({
     invoices.reduce<
       Record<
         string,
-        { id: string; numbers: string[]; clientName: string; sentAt: string; fileName: string }
+        { id: string; ids: string[]; numbers: string[]; clientName: string; sentAt: string; fileName: string }
       >
     >((groups, invoice) => {
       const id = invoice.pickupSignature
@@ -1511,11 +1743,13 @@ function PickupSection({
       if (invoice.pickupSignature?.onBehalfOfClient !== true) return groups
       const found = groups[id] ?? {
         id,
+        ids: [],
         numbers: [],
         clientName: invoice.clientName,
         sentAt: invoice.deliveryNote?.sentAt ?? '',
         fileName: invoice.deliveryNote?.fileName ?? '',
       }
+      found.ids.push(invoice.id)
       found.numbers.push(invoice.number)
       if (invoice.deliveryNote?.sentAt) found.sentAt = invoice.deliveryNote.sentAt
       if (invoice.deliveryNote?.fileName) found.fileName = invoice.deliveryNote.fileName
@@ -1525,6 +1759,87 @@ function PickupSection({
   )
 
   useEffect(() => subscribeSync(() => setJobs(listJobs())), [])
+
+  /**
+   * An item collected on the client's behalf: the signed invoice goes to the client on WhatsApp as a
+   * PDF. The person picks the client's chat inside WhatsApp. Only an invoice that is signed and has a
+   * payment can go, the same rule as the invoice screen's own Send.
+   */
+  async function sendInvoicesOnWhatsApp(group: { ids: string[]; numbers: string[]; clientName: string }) {
+    setWaNote('')
+    const picked = group.ids
+      .map((id) => invoices.find((invoice) => invoice.id === id))
+      .filter((invoice): invoice is Invoice => Boolean(invoice))
+    setBusy(true)
+    try {
+      const files: File[] = []
+      // The delivery note (the pick-up note) goes first. Payment has nothing to do with it.
+      const signed = picked.filter((invoice) => Boolean(invoice.pickupSignature?.image))
+      if (signed.length > 0) {
+        const signature = signed[0].pickupSignature!
+        const settings = readSettings()
+        const noteBlob = await buildDeliveryNotePdf({
+          businessName: settings.businessName,
+          address: settings.address,
+          phone: settings.phone,
+          email: settings.email,
+          logo: settings.logoDataUrl,
+          clientName: signed[0].clientName || 'Client',
+          at: signature.at || new Date().toISOString(),
+          invoices: signed.map((invoice) => ({
+            number: invoice.number,
+            issuedDate: invoice.issuedAt,
+            items: collectedItems(invoice),
+          })),
+          collectedBy: signature.name,
+          onBehalfOfClient: signature.onBehalfOfClient === true,
+          releasedBy: signature.releasedBy || invoiceReleasedBy(signed[0]),
+          signature: signature.image,
+        })
+        files.push(new File([noteBlob], `${signed[0].clientName || 'Client'} - Delivery note.pdf`, { type: 'application/pdf' }))
+      }
+      for (const invoice of picked) {
+        const blob = await invoicePdfBlob(invoice, 'INVOICE')
+        const client = (invoice.clientName || '').replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim()
+        files.push(new File([blob], `${client ? `${client} - ` : ''}${invoice.number}.pdf`, { type: 'application/pdf' }))
+      }
+      const by = picked[0]?.pickupSignature?.name || 'someone'
+      const words = `Hello, here ${group.numbers.length === 1 ? 'is the delivery note and invoice' : 'are the delivery note and invoices'} for ${group.numbers.join(', ')}. Your items were collected on your behalf by ${by}. Thank you.`
+      const onPhone = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+      if (onPhone && typeof navigator.share === 'function' && (typeof navigator.canShare !== 'function' || navigator.canShare({ files }))) {
+        await navigator.share({ title: 'Signed invoice', text: words, files })
+      } else {
+        for (const file of files) {
+          const url = URL.createObjectURL(file)
+          const link = document.createElement('a')
+          link.href = url
+          link.download = file.name
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          window.setTimeout(() => URL.revokeObjectURL(url), 2000)
+        }
+        window.open(`https://wa.me/?text=${encodeURIComponent(words)}`, '_blank', 'noopener,noreferrer')
+      }
+      for (const invoice of picked) {
+        writeAudit({
+          action: 'invoice.sent',
+          actorEmail: viewer.email,
+          orgId: invoice.orgId,
+          target: invoice.number,
+          detail: `Delivery note and invoice ${invoice.number} sent to the client by WhatsApp after collection on their behalf.`,
+        })
+        // Only a signed invoice with a payment can be marked sent; the rest simply go as they are.
+        if (!invoice.sentAt && sendBlockers(invoice).length === 0) await markSent(invoice.id).catch(() => undefined)
+      }
+      setWaNote('WhatsApp opened. Choose the client there and send.')
+    } catch (cause) {
+      if (cause instanceof Error && cause.name === 'AbortError') return
+      setWaNote(cause instanceof Error ? cause.message : 'WhatsApp did not open.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   /**
    * PHASE 59, ITEM 4: a collection's own drawing is rubbed out only when that collection is saved
@@ -1603,6 +1918,9 @@ function PickupSection({
     if (!card || !form) return
     const onBehalf = form.collectedFor === 'onBehalf'
     const targets = [card.invoice, ...sameClientOf(card.invoice).filter((invoice) => form.extras[invoice.id] === true)]
+    // The handover box only counts while something is still owed on a ticked invoice.
+    const owed = targets.reduce((sum, invoice) => sum + Math.max(0, invoice.balanceKobo || 0), 0)
+    const balanceNote = owed > 0 && form.balance !== '' ? BALANCE_WORDS[form.balance] : ''
     setAskSave('')
     setError(null)
     setNotice(null)
@@ -1623,14 +1941,22 @@ function PickupSection({
         releasedBy,
         feedback: form.feedback.trim(),
         collectedOn: form.collectedOn,
+        balanceNote,
         actor: { email: viewer.email, role: viewer.role, permissions: viewer.permissions },
       })
+      if (form.balance === 'free' && owed > 0) {
+        for (const invoice of targets) {
+          if ((invoice.balanceKobo || 0) > 0) void createFreeCheck(invoice, viewer.email)
+        }
+      }
       writeAudit({
         action: 'invoice.collected',
         actorEmail: viewer.email,
         orgId,
         target: targets.map((invoice) => invoice.number).join(', '),
-        detail: `Collected by ${form.collector.trim()} (${onBehalf ? 'on behalf of customer' : 'customer'}) — delivery note ${answer.deliveryNoteId}`,
+        detail: `Collected by ${form.collector.trim()} (${onBehalf ? 'on behalf of customer' : 'customer'}) — delivery note ${answer.deliveryNoteId}${
+          owed > 0 ? ` — unpaid ${formatNaira(owed)}: ${balanceNote || 'nothing ticked'}` : ''
+        }`,
       })
       // Item 2: one Pickup record per collected invoice, into the Clients folder, through the
       // sync that was already there. A failure here never undoes the collection itself.
@@ -1717,15 +2043,15 @@ function PickupSection({
       {waitingBack.length > 0 ? (
         <div className={PANEL}>
           <h3 className="text-[14px] font-semibold">Shipped back, waiting to be received</h3>
-          <p className={SMALL}>
-            Sent back by another sub account. Press Received once the item is in your hands: who
-            received it and when are recorded, and its line becomes ready to collect below, worked on
-            at that sub account by the staff named on it.
-          </p>
+          <p className={SMALL}>Press Received once the item is in your hands.</p>
           <ul className="space-y-2">
             {waitingBack.map((shipment) => (
               <li key={shipment.id} className="border-t border-line pt-2 space-y-1">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  {/* THIS TASK, ITEM 7: this card named the item, the invoice, the line and the
+                      service, but never the client. The name now comes first, as on every other
+                      shipping card. */}
+                  <strong className="text-[13px]">{clientNameOf(shipment, invoices)}</strong>
                   <strong className="text-[13px]">{shipment.item.itemName}</strong>
                   <span className="tag">{shipment.invoiceNo}</span>
                   <span className={SMALL}>line {shipment.lineNo || '—'}</span>
@@ -1774,51 +2100,145 @@ function PickupSection({
         />
       ))}
 
+      {/* ITEM 8 — Pickup's search box: top of the content, above the three figures and the list. */}
+      <SearchBox
+        value={pickupFind}
+        onChange={setPickupFind}
+        placeholder="Search pickup"
+        count={pickupNeedle ? pickupShown.length : undefined}
+      />
+
       {/* PHASE 61, PART A: the three figures are counted from the very rows the two sections are
           built from — the paid lines of the invoices that qualify, exactly as Assigned defines both
           — and a line that is away at another sub account, or on its way back, counts in none of
           them. Nothing stored is trusted: they are worked out again from the lines each render. */}
-      <div className="grid grid-cols-3 gap-2">
-        {PICKUP_STATUSES.map((where) => {
-          const rows = figureOf(where.id)
-          const open = openFigure === where.id
+      <div className="grid grid-cols-4 gap-2">
+        {(
+          [
+            ['all', 'All'],
+            ['ready', 'Ready'],
+            ['unpaid', 'Treated Unpaid'],
+            ['collected', 'Collected'],
+          ] as const
+        ).map(([id, label]) => {
+          const open = id === 'unpaid' ? unpaidOpen : openFigure === id
           return (
             <button
-              key={where.id}
+              key={id}
               type="button"
-              className="rounded-md border border-line bg-white p-2 text-center"
+              className="rounded-md border border-line bg-white px-2 py-3 text-center"
+              style={open ? BLACK : undefined}
               aria-pressed={open}
-              aria-label={`${rows.length} ${where.label}. Press to list the items this counts.`}
-              onClick={() => setOpenFigure(open ? '' : where.id)}
+              aria-label={`${label}. Press to list these items.`}
+              onClick={() => {
+                if (id === 'unpaid') {
+                  setUnpaidOpen(!unpaidOpen)
+                  setOpenFigure('')
+                } else {
+                  setOpenFigure(open ? '' : id)
+                  setUnpaidOpen(false)
+                }
+              }}
             >
-              <strong className="block text-[16px]">{rows.length}</strong>
-              <span className="text-[11px] text-muted">{where.label}</span>
+              <span className="text-[12px] font-semibold text-muted" style={open ? WHITE : undefined}>
+                {label}
+              </span>
             </button>
           )
         })}
       </div>
+      <PeriodPicker value={pickupPeriod} onChange={setPickupPeriod} days={countedRows.map((row) => pickupDay(row.invoice, row.line, row.place))} />
 
-      {/* The figure that was pressed, opened: exactly the lines it counted, so it can be checked. */}
-      {openFigure ? (
+      {unpaidOpen && unpaidRows.length > 0 ? (
         <div className={PANEL}>
-          <h3 className="text-[14px] font-semibold">
-            {pickupLabel(openFigure)} · {figureOf(openFigure).length}
-          </h3>
-          {figureOf(openFigure).length === 0 ? (
-            <p className={SMALL}>Nothing is in this figure right now.</p>
-          ) : (
+          {(
             <ul className="space-y-1">
-              {figureOf(openFigure).map((row) => (
-                <li
-                  key={`${row.invoice.id}:${row.line.id}`}
-                  className="flex flex-wrap items-baseline gap-x-2 border-t border-line pt-1"
-                >
-                  <span className="tag">{row.invoice.number || 'No number yet'}</span>
-                  <strong className="text-[13px]">{row.invoice.clientName || 'Client'}</strong>
-                  <span className="text-[13px]">{lineNameOf(row.line)}</span>
-                  <span className="tag">{pickupLabel(row.place)}</span>
+              {unpaidRows.map((row) => (
+                <li key={`${row.invoice.id}:${row.line.id}`} className="border-t border-line pt-1 text-[13px]">
+                  <strong>{row.invoice.clientName || 'Client'}</strong>{' '}
+                  <span className="tag">{row.invoice.number || 'No number yet'}</span> {lineNameOf(row.line)}
+                  <span className="block text-[12px] text-muted">
+                    {formatNaira(row.invoice.balanceKobo)} owing · {pickupLabel(row.place)}
+                    {row.invoice.pickupSignature?.balanceNote ? ` · ${row.invoice.pickupSignature.balanceNote}` : ''}
+                  </span>
                 </li>
               ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+
+      {/* The figure that was pressed: the items that have a card are the cards listed below, so the
+          same person is never shown twice; only an item with no card yet is listed here. */}
+      {openFigure && figureOf(openFigure).some((row) => !cards.some((card) => cardKey(card) === `${row.invoice.id}:${row.line.id}`)) ? (
+        <div className={PANEL}>
+          {(
+            <ul className="space-y-1">
+              {figureOf(openFigure)
+                .filter((row) => !cards.some((card) => cardKey(card) === `${row.invoice.id}:${row.line.id}`))
+                .map((row) => {
+                  const rowKey = `${row.invoice.id}:${row.line.id}`
+                  const shownOpen = rowOpen[rowKey] === true
+                  return (
+                    <li key={rowKey} className="border-t border-line pt-1">
+                      <button
+                        type="button"
+                        className="flex w-full flex-wrap items-baseline gap-x-2 text-left"
+                        aria-expanded={shownOpen}
+                        onClick={() => setRowOpen((previous) => ({ ...previous, [rowKey]: !shownOpen }))}
+                      >
+                        <span className="tag">{row.invoice.number || 'No number yet'}</span>
+                        <strong className="text-[13px]">{row.invoice.clientName || 'Client'}</strong>
+                        <span className="text-[13px]">{lineNameOf(row.line)}</span>
+                        <span className="tag">{pickupLabel(row.place)}</span>
+                        <span className="ml-auto text-[12px] text-muted">{shownOpen ? 'Close' : 'Open'}</span>
+                      </button>
+                      {shownOpen ? (
+                        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[13px]">
+                          <dt className="text-muted">Client</dt>
+                          <dd>{row.invoice.clientName || 'Client'}</dd>
+                          {row.invoice.clientPhone ? (
+                            <>
+                              <dt className="text-muted">Phone</dt>
+                              <dd>{row.invoice.clientPhone}</dd>
+                            </>
+                          ) : null}
+                          <dt className="text-muted">Invoice</dt>
+                          <dd>{row.invoice.number || 'No number yet'}</dd>
+                          <dt className="text-muted">Date</dt>
+                          <dd>{dayOf(row.invoice.issuedAt)}</dd>
+                          <dt className="text-muted">Item</dt>
+                          <dd>
+                            {lineNameOf(row.line)}
+                            {row.line.quantity > 1 ? ` × ${row.line.quantity}` : ''}
+                          </dd>
+                          {row.line.description ? (
+                            <>
+                              <dt className="text-muted">Work</dt>
+                              <dd>{row.line.description}</dd>
+                            </>
+                          ) : null}
+                          <dt className="text-muted">Service</dt>
+                          <dd>
+                            {[row.line.category, row.line.service].filter(Boolean).join(' · ')}
+                            {' · '}
+                            {speedLabel(row.line.speed ?? row.invoice.speed)}
+                          </dd>
+                          <dt className="text-muted">Worked on by</dt>
+                          <dd>{assigneesLabel(row.line)}</dd>
+                          <dt className="text-muted">Work approved</dt>
+                          <dd>{row.line.workApproved === true ? 'Yes' : 'Not yet'}</dd>
+                          {row.invoice.pickupDate ? (
+                            <>
+                              <dt className="text-muted">Pick-up date</dt>
+                              <dd>{row.invoice.pickupDate}</dd>
+                            </>
+                          ) : null}
+                        </dl>
+                      ) : null}
+                    </li>
+                  )
+                })}
             </ul>
           )}
         </div>
@@ -1841,43 +2261,68 @@ function PickupSection({
                   {group.fileName && statusOf(group.fileName) ? ` · ${statusOf(group.fileName)}` : ''}
                 </span>
               </p>
-              <button type="button" className="btn-line admin-small" disabled={busy} onClick={() => sendFor(group)}>
-                {group.sentAt ? 'Send again' : 'Send delivery note to Drive'}
-              </button>
+              <span className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="btn-line admin-small"
+                  disabled={busy}
+                  onClick={() => void sendInvoicesOnWhatsApp(group)}
+                >
+                  Send note and invoice on WhatsApp
+                </button>
+                <button type="button" className="btn-line admin-small" disabled={busy} onClick={() => sendFor(group)}>
+                  {group.sentAt ? 'Send again' : 'Send delivery note to Drive'}
+                </button>
+              </span>
             </div>
           ))}
+          {waNote ? <p className="text-[12px] text-muted">{waNote}</p> : null}
         </div>
       ) : (
-        <p className={SMALL}>
-          A delivery note becomes available here once an item has been collected on the customer's behalf. Nothing is
-          sent to the Drive until the button is pressed.
-        </p>
+        null
       )}
 
-      {cards.length === 0 ? (
-        <div className={PANEL}>
-          <p className="text-[13px]">Nothing is waiting to be collected.</p>
-          <p className={SMALL}>
-            An item appears here once its Work approved switch is on. Turn that on in Assigned Invoices, then come back.
-          </p>
-        </div>
-      ) : null}
-
       <ul className="space-y-2">
-        {cards.map((card) => {
+        {(pickupBlank ? [] : pickupCards)
+          .filter((card) => (!openFigure || openFigure === 'all' || placeOf(card.line) === openFigure) && (!unpaidOpen || (card.invoice.balanceKobo || 0) > 0) && inPeriod(pickupDay(card.invoice, card.line, placeOf(card.line)), pickupPeriod))
+          .map((card) => {
           const key = cardKey(card)
           const open = opened[key] === true
           const form = formOf(key)
           const ready = canSave(form)
           const asking = askSave === key
+          const expanded = open || peek[key] === true
           return (
             <li key={key} className={PANEL}>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <strong className="text-[13px]">{card.invoice.clientName || 'Client'}</strong>
-                <span className={SMALL}>{card.invoice.number}</span>
-                <span className="tag">{pickupLabel(placeOf(card.line))}</span>
-              </div>
-              <p className="text-[13px]">{lineNameOf(card.line)}</p>
+              <button
+                type="button"
+                className="flex w-full items-start justify-between gap-2 text-left"
+                aria-expanded={expanded}
+                onClick={() => {
+                  if (expanded) {
+                    setOpened((previous) => ({ ...previous, [key]: false }))
+                    setPeek((previous) => ({ ...previous, [key]: false }))
+                  } else {
+                    setPeek((previous) => ({ ...previous, [key]: true }))
+                  }
+                }}
+              >
+                <span className="min-w-0">
+                  <strong className="block truncate text-[14px]">{card.invoice.clientName || 'Client'}</strong>
+                  <span className={SMALL}>
+                    {card.invoice.number}
+                    {treatTag(card.invoice) ? ` · ${treatTag(card.invoice)}` : ''}
+                  </span>
+                </span>
+                <span className="shrink-0 text-right">
+                  <span className="block text-[13px]">{lineNameOf(card.line)}</span>
+                  <span className="text-[12px] text-muted">
+                    {pickupLabel(placeOf(card.line))} · {expanded ? 'Close' : 'Open'}
+                  </span>
+                </span>
+              </button>
+              {expanded ? (
+              <div className="mt-2 space-y-2">
               <p className={SMALL}>{card.line.description || 'No work written down'}</p>
               {/* PHASE 60, ITEM 4: the line remembers the other sub account that worked on it, so
                   the card says where and by whom — the staff it came back with. */}
@@ -1935,6 +2380,48 @@ function PickupSection({
                       onChange={(event) => patchForm(key, { collectedOn: event.target.value })}
                     />
                   </label>
+
+                  {(() => {
+                    const owing = [card.invoice, ...sameClientOf(card.invoice).filter((row) => form.extras[row.id] === true)]
+                    const owedKobo = owing.reduce((sum, row) => sum + Math.max(0, row.balanceKobo || 0), 0)
+                    if (owedKobo <= 0) return null
+                    return (
+                      <Fold
+                        title={`Treated Unpaid · ${formatNaira(owedKobo)}`}
+                        hint={form.balance ? BALANCE_WORDS[form.balance] : 'Tick what applies (optional)'}
+                        forceOpen={form.balance !== ''}
+                      >
+                        <fieldset className="admin-fieldset">
+                          <legend className="admin-legend">Before handover</legend>
+                          {(Object.keys(BALANCE_WORDS) as Exclude<PickupForm['balance'], ''>[]).map((choice) => (
+                            <label key={choice} className="admin-check">
+                              <input
+                                type="radio"
+                                name={`balance-${key}`}
+                                checked={form.balance === choice}
+                                onChange={() => patchForm(key, { balance: choice })}
+                              />
+                              <span>{BALANCE_WORDS[choice]}</span>
+                            </label>
+                          ))}
+                          {form.balance !== '' ? (
+                            <button
+                              type="button"
+                              className="btn-line admin-small"
+                              onClick={() => patchForm(key, { balance: '' })}
+                            >
+                              Remove tick
+                            </button>
+                          ) : null}
+                          {form.collectedFor === 'onBehalf' ? (
+                            <p className={SMALL}>
+                              The invoice with this balance goes to the client with the delivery note, from the Send note and invoice on WhatsApp button after saving.
+                            </p>
+                          ) : null}
+                        </fieldset>
+                      </Fold>
+                    )
+                  })()}
 
                   <label className="field">
                     <span className="sr-only">Feedback</span>
@@ -2055,6 +2542,8 @@ function PickupSection({
                   Collect this item
                 </button>
               )}
+              </div>
+              ) : null}
             </li>
           )
         })}
@@ -2078,6 +2567,21 @@ export function WorkshopPanel({ viewer, orgId, start }: Props) {
    * to the live listener: when its answer lands, this panel reads the list again.
    */
   const [reading, setReading] = useState(true)
+  /**
+   * ITEM 6 — WHY THE LISTS USED TO JUMP, AND WHAT FIXES IT FOR ALL THREE.
+   *
+   * `reload()` set `reading` back to true on EVERY call, and the render below shows "Loading…" and
+   * nothing else while `reading` is true. So every live answer, every tick and every change raised
+   * anywhere on the screen tore the whole list out of the page and built a new one: the box being
+   * typed into was a different box afterwards, which is why the cursor and the half-typed name went,
+   * and why the page scrolled back to the top. Nothing was wrong with the field itself.
+   *
+   * The fix is that "Loading…" is only for the first read of a section. After that a refresh updates
+   * the rows in place: same components, same keys, same box, so the caret, the text and the scroll
+   * all stay where the person put them. Assigned, Pickup and Demurrage share this panel, so they are
+   * all fixed by the one change.
+   */
+  const loadedOnce = useRef(false)
   const live = useInvoicesVersion()
   const [roster, setRoster] = useState<{ email: string; name: string }[]>([])
   const [office, setOffice] = useState('')
@@ -2085,7 +2589,8 @@ export function WorkshopPanel({ viewer, orgId, start }: Props) {
 
   const reload = useCallback(async () => {
     setError(null)
-    setReading(true)
+    // ITEM 6: only the first read shows "Loading…". A later refresh keeps the rows on screen.
+    if (!loadedOnce.current) setReading(true)
     try {
       const org = orgId || 'local'
       /* PHASE 55: the sub account in view — the one an owner or admin opened, or a staff
@@ -2120,6 +2625,7 @@ export function WorkshopPanel({ viewer, orgId, start }: Props) {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'This list could not be read.')
     } finally {
+      loadedOnce.current = true
       setReading(false)
     }
   }, [orgId, viewer.email])

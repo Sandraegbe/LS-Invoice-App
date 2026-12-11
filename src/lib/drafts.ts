@@ -26,15 +26,23 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { firebaseAuth, firestoreDb } from './firebase'
 
-const DB_NAME = 'ls-invoice-drafts'
-const STORE = 'drafts'
-const VERSION = 1
-
 /**
- * How long after the last keystroke a draft is written. PHASE 25, ITEM 2: one second, as the
- * person asked — long enough that a paragraph typed at speed is one write, short enough that
- * closing the screen loses nothing. Leaving the screen writes at once (see the flush below).
+ * ITEM 19 — A DRAFT IS MEMORY-ONLY.
+ *
+ * This module used to keep every unfinished form in the browser's own database (IndexedDB), with a
+ * copy of the text in localStorage so a form opened already filled. Both are browser storage, and the
+ * person's rule is that nothing of the sort is kept there — so the device half of a draft now lives
+ * in this module's map, for as long as the tab is open, and nowhere else.
+ *
+ * What survives a reload is the TEXT copy in the person's own record — `users/{uid}/drafts/{form}` in
+ * Firestore — which is a record on the server, not in the browser. Photos never travelled with that
+ * copy, and now neither does anything else: it is text only.
+ *
+ * Why the memory map is still shaped like a store: every caller in the app already spoke to it this
+ * way, so keeping the same three calls (get, put, delete) changed one file instead of thirty.
  */
+
+/** How long after the last keystroke a draft is written. */
 const SETTLE_MS = 1000
 
 /** One draft as it sits on the device. */
@@ -58,53 +66,38 @@ function keyOf(email: string, form: string): string {
   return `${email.trim().toLowerCase()}::${form}`
 }
 
-/** Used only when the browser has no database to offer: the draft then lives for this visit. */
+/** The whole device-side store: this visit, this tab, gone when it closes. */
 const memory = new Map<string, Kept<unknown>>()
 
-let handle: Promise<IDBDatabase | null> | null = null
-
-function openDatabase(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null)
-  if (handle) return handle
-  handle = new Promise<IDBDatabase | null>((resolve) => {
-    let request: IDBOpenDBRequest
-    try {
-      request = indexedDB.open(DB_NAME, VERSION)
-    } catch {
-      resolve(null)
-      return
-    }
-    request.onupgradeneeded = () => {
-      const database = request.result
-      if (!database.objectStoreNames.contains(STORE)) database.createObjectStore(STORE)
-    }
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => resolve(null)
-    request.onblocked = () => resolve(null)
-  })
-  return handle
+/** A request answered at once, because there is no disk to wait for. */
+function answered<T>(produce: () => T): IDBRequest<T> {
+  return { result: produce() } as unknown as IDBRequest<T>
 }
 
-function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
-  return new Promise<T | null>((resolve) => {
-    void openDatabase().then((database) => {
-      if (!database) {
-        resolve(null)
-        return
-      }
-      let transaction: IDBTransaction
-      try {
-        transaction = database.transaction(STORE, mode)
-      } catch {
-        resolve(null)
-        return
-      }
-      const request = work(transaction.objectStore(STORE))
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => resolve(null)
-      transaction.onabort = () => resolve(null)
-    })
-  })
+/** A stand-in for the object store the callers expect, backed by the map above. */
+function memoryStore(): IDBObjectStore {
+  return {
+    get: (key: IDBValidKey) => answered(() => memory.get(String(key)) as unknown),
+    put: (value: unknown, key: IDBValidKey) =>
+      answered(() => {
+        memory.set(String(key), value as Kept<unknown>)
+        return key
+      }),
+    delete: (key: IDBValidKey) =>
+      answered(() => {
+        memory.delete(String(key))
+        return undefined
+      }),
+  } as unknown as IDBObjectStore
+}
+
+function run<T>(_mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
+  try {
+    const result = work(memoryStore()).result as T | undefined
+    return Promise.resolve(result === undefined ? null : result)
+  } catch {
+    return Promise.resolve(null)
+  }
 }
 
 /* ------------------------- PHASE 23, ITEM 6 — the text half of a draft, in the person's record */
@@ -248,19 +241,14 @@ export async function readDraft<T>(email: string, form: string): Promise<Kept<T>
 /**
  * THE FAST COPY OF A DRAFT'S TEXT, SO A FORM OPENS ALREADY FILLED.
  *
- * The real draft lives in IndexedDB, which answers a moment later, so a screen that waits for it
- * paints one empty frame first and only then fills itself in. This is that same text written into
- * the small storage the browser answers instantly, read while the screen is still being built, so
- * every field the person typed is on the screen from its first moment. It is text only (no photo
- * and no signature drawing, which stay in IndexedDB), and it is never the answer of record: the
- * draft itself is. It belongs to the person and the form alone, like the draft it copies.
+ * ITEM 19 — this copy used to sit in localStorage. It is now a map in this module: a form still opens
+ * already filled, because the fast copy is read while the screen is being built, but nothing of it is
+ * written into the browser. The answer of record is still the draft itself.
  */
-const MIRROR_PREFIX = 'ls-invoice.draft-text:'
-/** Past this the browser's small storage is not the place for it: IndexedDB keeps it instead. */
-const MIRROR_LIMIT = 150_000
+const mirror = new Map<string, string>()
 
 function mirrorKey(email: string, form: string): string {
-  return `${MIRROR_PREFIX}${keyOf(email, form)}`
+  return `${keyOf(email, form)}`
 }
 
 /** A screen position is not a form: those, and the list's own filter, keep their own copy. */
@@ -269,26 +257,17 @@ function mirrorable(form: string): boolean {
 }
 
 function writeMirror(email: string, form: string, value: unknown): void {
-  if (typeof window === 'undefined' || !window.localStorage || !mirrorable(form)) return
+  if (!mirrorable(form)) return
   try {
     const { value: text } = textOnly(value)
-    const body = JSON.stringify(text)
-    if (body.length > MIRROR_LIMIT) {
-      window.localStorage.removeItem(mirrorKey(email, form))
-      return
-    }
-    window.localStorage.setItem(mirrorKey(email, form), body)
+    mirror.set(mirrorKey(email, form), JSON.stringify(text))
   } catch {
-    /* full or refused: the real draft in IndexedDB still has everything */
+    /* nothing to keep: the draft itself still has everything */
   }
 }
 
 function dropMirror(email: string, form: string): void {
-  try {
-    window.localStorage.removeItem(mirrorKey(email, form))
-  } catch {
-    /* nothing kept there: nothing to forget */
-  }
+  mirror.delete(mirrorKey(email, form))
 }
 
 /**
@@ -300,9 +279,9 @@ function dropMirror(email: string, form: string): void {
  * pick-up date — instead of an empty form that fills in a moment later. Null means nothing is kept.
  */
 export function readDraftSync<T>(email: string, form: string): T | null {
-  if (typeof window === 'undefined' || !window.localStorage || !mirrorable(form)) return null
+  if (!mirrorable(form)) return null
   try {
-    const body = window.localStorage.getItem(mirrorKey(email, form))
+    const body = mirror.get(mirrorKey(email, form))
     if (!body) return null
     return JSON.parse(body) as T
   } catch {
@@ -353,46 +332,13 @@ export interface WaitingDraft {
   mediaElsewhere?: boolean
 }
 
-/** Every waiting draft the store holds, one cursor at a time, so nothing is held open. */
+/** Every waiting draft this tab holds. Memory only now, so there is no cursor to walk. */
 function allKept(): Promise<{ key: string; kept: Kept<unknown> }[]> {
-  return new Promise((resolve) => {
-    void openDatabase().then((database) => {
-      if (!database) {
-        resolve([])
-        return
-      }
-      let transaction: IDBTransaction
-      try {
-        transaction = database.transaction(STORE, 'readonly')
-      } catch {
-        resolve([])
-        return
-      }
-      const found: { key: string; kept: Kept<unknown> }[] = []
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        resolve(found)
-      }
-      const request = transaction.objectStore(STORE).openCursor()
-      request.onsuccess = () => {
-        const cursor = request.result
-        if (!cursor) {
-          finish()
-          return
-        }
-        const kept = cursor.value as Kept<unknown> | null
-        if (kept && typeof kept === 'object' && 'value' in kept) {
-          found.push({ key: String(cursor.key), kept: { value: kept.value, at: typeof kept.at === 'number' ? kept.at : 0 } })
-        }
-        cursor.continue()
-      }
-      request.onerror = finish
-      transaction.onabort = finish
-      transaction.oncomplete = finish
-    })
-  })
+  const found: { key: string; kept: Kept<unknown> }[] = []
+  for (const [key, kept] of memory) {
+    found.push({ key, kept: { value: kept.value, at: typeof kept.at === 'number' ? kept.at : 0 } })
+  }
+  return Promise.resolve(found)
 }
 
 /**
@@ -523,6 +469,13 @@ export function useDraft<T>({ email, form, value, restore, keep, enabled = true 
   keepRef.current = keep
   /** The last thing written (or read back), so an untouched form writes nothing. */
   const written = useRef<string>('')
+  /**
+   * What the form held when it opened with no draft waiting. A form that is back to this has had
+   * nothing written in it, so it leaves no draft however it got there. Anything the form fills in
+   * for itself in its first moments (a saved profile arriving, a default) counts as how it opened.
+   */
+  const baseline = useRef<string | null>(null)
+  const openedAt = useRef(0)
 
   // Read the draft that is waiting for this form.
   useEffect(() => {
@@ -532,6 +485,7 @@ export function useDraft<T>({ email, form, value, restore, keep, enabled = true 
     setSavedAt(0)
     setMediaElsewhere(false)
     written.current = ''
+    baseline.current = null
     void readDraft<T>(email, form).then((kept) => {
       if (!live) return
       if (kept) {
@@ -540,6 +494,10 @@ export function useDraft<T>({ email, form, value, restore, keep, enabled = true 
         setWaiting(true)
         setSavedAt(kept.at)
         setMediaElsewhere(kept.fromCloud === true && kept.hadMedia === true)
+      } else {
+        baseline.current = signature(valueRef.current)
+        written.current = baseline.current
+        openedAt.current = Date.now()
       }
       setLoaded(true)
     })
@@ -554,7 +512,7 @@ export function useDraft<T>({ email, form, value, restore, keep, enabled = true 
     const stamp = signature(current)
     if (stamp === written.current) return
     written.current = stamp
-    if (keepRef.current && !keepRef.current(current)) {
+    if ((baseline.current !== null && stamp === baseline.current) || (keepRef.current && !keepRef.current(current))) {
       // Nothing has been typed: an untouched form leaves no draft behind.
       void dropDraft(email, form)
       setWaiting(false)
@@ -572,6 +530,12 @@ export function useDraft<T>({ email, form, value, restore, keep, enabled = true 
   useEffect(() => {
     if (!enabled || !loaded) return
     if (snapshot === written.current) return
+    // Still opening: whatever the form fills in for itself now is how it opened, not something typed.
+    if (baseline.current !== null && Date.now() - openedAt.current < 1500) {
+      baseline.current = snapshot
+      written.current = snapshot
+      return
+    }
     const timer = window.setTimeout(persist, SETTLE_MS)
     return () => window.clearTimeout(timer)
   }, [snapshot, enabled, loaded, persist])

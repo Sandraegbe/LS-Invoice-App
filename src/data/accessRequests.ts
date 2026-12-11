@@ -133,6 +133,30 @@ export async function listAccessRequests(): Promise<AccessRequest[]> {
 }
 
 /**
+ * ITEM 18 — THE WAITING LIST LIVE.
+ *
+ * "Check again" stays, because a person likes a button, but the list no longer needs it: this keeps a
+ * listener open on the access-requests collection and hands back every change as it happens, so a
+ * request that arrives while the admin is looking appears without a refresh. Returns the function that
+ * stops it. A refusal is passed to onError rather than swallowed, so the screen can print the reason.
+ */
+export async function watchAccessRequests(
+  onChange: (rows: AccessRequest[]) => void,
+  onError?: (cause: unknown) => void,
+): Promise<() => void> {
+  const db = await firestoreDb()
+  if (!db) return () => undefined
+  const { collection, onSnapshot } = await import('firebase/firestore')
+  return onSnapshot(
+    collection(db, ACCESS_REQUESTS_COLLECTION),
+    (snapshot) => {
+      onChange(inOrder(snapshot.docs.map((entry) => toRequest(entry.id, entry.data() as Record<string, unknown>))))
+    },
+    (cause) => onError?.(cause),
+  )
+}
+
+/**
  * Take the request away: "Dismiss" on the admin's list, and also the last step of "Give access",
  * where the invite has just been saved. Only the request document goes — never an invoice, a person
  * or an office.

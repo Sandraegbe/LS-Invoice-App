@@ -25,3 +25,5 @@ tsconfig.tsbuildinfo
 tmp-*.txt
 span
 tmp-peek.txt
+The whole app*
+*.txt
