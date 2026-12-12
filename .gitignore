@@ -25,3 +25,4 @@ tsconfig.tsbuildinfo
 tmp-*.txt
 span
 tmp-peek.txt
+debug.log
