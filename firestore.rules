@@ -121,7 +121,7 @@ service cloud.firestore {
         && p.keys().hasOnly([
              'createInvoices', 'managePayments', 'manageDemurrage',
              'manageServices', 'uploadMedia', 'manageStaff'])
-        && p.keys().size() == 6;
+                && p.keys().size() >= 1;
     }
 
     // users
@@ -167,16 +167,35 @@ service cloud.firestore {
         && request.resource.data.disabled == resource.data.disabled
         && request.resource.data.email == resource.data.email;
 
-      // The admin changes role, ticks or the disabled flag for someone else.
-      allow update: if managesStaff()
+       // The Owner may switch their OWN ticks on or off, never their role, office or access,
+      // and never the manageStaff tick, so the Owner can never lock themselves out.
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && isOwner()
+        && !isDisabled()
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.orgId == resource.data.orgId
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.get('officeId', '') == resource.data.get('officeId', '')
+        && request.resource.data.disabled == resource.data.disabled
+        && onlyPermissions(request.resource.data.permissions)
+        && request.resource.data.permissions.manageStaff == true;
+
+      // The owner or an admin changes role, ticks or the disabled flag for SOMEONE ELSE.
+      // Nobody but the owner can change an admin's role, and nobody can change the owner here.
+      allow update: if (managesStaff() || (isAdminHere() && isOwner()))
         && request.auth.uid != uid
         && resource.data.orgId == currentUser().orgId
         && request.resource.data.orgId == resource.data.orgId
         && request.resource.data.email == resource.data.email
         && request.resource.data.role in ['admin', 'staff']
         && (request.resource.data.role == resource.data.role || isOwner())
-        && request.resource.data.get('officeId', '') is string
-        && onlyPermissions(request.resource.data.permissions);
+        && request.resource.data.disabled is bool
+        && (request.resource.data.get('officeId', '') is string
+            || request.resource.data.get('officeId', null) == resource.data.get('officeId', null))
+        && (request.resource.data.permissions == resource.data.permissions
+            || onlyPermissions(request.resource.data.permissions))
+        && get(/databases/$(database)/documents/ownership/main).data.ownerUid != uid;
 
       allow delete: if managesStaff()
         && request.auth.uid != uid
@@ -240,13 +259,14 @@ service cloud.firestore {
         && request.resource.data.get('officeId', '') is string
         && onlyPermissions(request.resource.data.permissions);
 
-      allow update: if managesStaff()
+      allow update: if (managesStaff() || (isAdminHere() && isOwner()))
         && resource.data.orgId == currentUser().orgId
         && request.resource.data.email == resource.data.email
         && request.resource.data.orgId == resource.data.orgId
         && request.resource.data.permissions is map
-        && request.resource.data.disabled is bool
-        && request.resource.data.get('officeId', '') is string
+        && request.resource.data.get('disabled', false) is bool
+        && (request.resource.data.get('officeId', '') is string
+            || request.resource.data.get('officeId', null) == resource.data.get('officeId', null))
         && request.resource.data.status in ['pending', 'accepted', 'revoked'];
 
       allow update: if signedIn()
@@ -283,8 +303,8 @@ service cloud.firestore {
         && sectionsOk(request.resource.data);
 
       allow update: if managesStaff()
-        && resource.data.orgId == currentUser().orgId
-        && request.resource.data.orgId == resource.data.orgId
+        && (resource.data.get('orgId', '') == currentUser().orgId || resource.data.get('orgId', '') == '')
+        && request.resource.data.orgId == currentUser().orgId
         && request.resource.data.name is string
         && request.resource.data.name.size() > 0
         && request.resource.data.active is bool
@@ -293,7 +313,7 @@ service cloud.firestore {
         && request.resource.data.get('nextNumber', 1) is int
         && request.resource.data.get('nextNumber', 1) >= 1
         && request.resource.data.get('counterYear', 0) is int
-        && request.resource.data.keys().hasOnly([
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
              'name', 'prefix', 'nextNumber', 'counterYear', 'address', 'phones', 'email', 'website',
              'bankName', 'bankAccountName', 'bankAccountNumber',
              'active', 'createdAt', 'updatedAt', 'orgId', 'sections'])
@@ -319,7 +339,11 @@ service cloud.firestore {
 
       allow update: if false;
 
-      allow delete: if managesStaff() && resource.data.orgId == currentUser().orgId;
+     // The owner and admin can remove a name anywhere; an office user only in their own office.
+      allow delete: if signedIn()
+        && !isDisabled()
+        && resource.data.orgId == currentUser().orgId
+        && (managesStaff() || writesInto(resource.data.get('officeId', '')));
     }
 
     // audit log: append only
@@ -345,8 +369,8 @@ service cloud.firestore {
     match /reportLayouts/{uid} {
       allow read: if signedIn()
         && request.auth.uid == uid
-        && resource.data.uid == uid
-        && resource.data.orgId == currentUser().orgId;
+        && (resource == null
+          || (resource.data.uid == uid && resource.data.orgId == currentUser().orgId));
 
       allow create, update: if managesStaff()
         && !isDisabled()
@@ -475,7 +499,11 @@ service cloud.firestore {
         && request.resource.data.createdBy is string
         && request.resource.data.payments is list
         && (may('managePayments') || request.resource.data.payments.size() == 0)
-        && request.resource.data.get('ownerSignature', null) == null
+        && (request.resource.data.get('ownerSignature', null) == null
+      || (request.resource.data.ownerSignature is map
+        && request.resource.data.ownerSignature.keys().hasOnly(['dataUrl', 'name', 'email', 'signedAt'])
+        && request.resource.data.ownerSignature.dataUrl
+           == get(/databases/$(database)/documents/settings/ownerSign).data.signatureDataUrl))
         && request.resource.data.get('paidStamp', null) == null;
 
       // The raiser or an admin corrects an unsent invoice. The signature is never touched here.
@@ -657,7 +685,7 @@ service cloud.firestore {
         && request.resource.data.item is map
         && request.resource.data.item.keys().hasOnly(
              ['itemName', 'invoiceNo', 'dateOfTransaction', 'workToBeDone', 'service',
-              'serviceCategory', 'quantity', 'serviceLevel', 'pickupDate'])
+              'serviceCategory', 'quantity', 'serviceLevel', 'pickupDate', 'customerName'])
         && request.resource.data.keys().hasOnly([
              'id', 'shipmentId', 'orgId', 'invoiceId', 'lineId', 'invoiceNo', 'lineNo',
              'originOfficeId', 'originOfficeName', 'destinationOfficeId', 'destinationOfficeName',
@@ -817,6 +845,42 @@ service cloud.firestore {
         && request.resource.data.active is bool
         && request.resource.data.keys().hasOnly(['name', 'active', 'orgId', 'updatedAt']);
 
+      allow delete: if false;
+    }
+
+    // people who signed in but have no invite yet ask the admin for access
+    match /accessRequests/{requestId} {
+      allow read: if signedIn() && (requestId == myEmail() || managesStaff());
+      allow create: if signedIn()
+        && requestId == myEmail()
+        && request.resource.data.email == requestId
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.keys().hasOnly(['email', 'uid', 'name', 'status', 'requestedAt']);
+      allow update: if signedIn()
+        && requestId == myEmail()
+        && resource.data.status == 'waiting'
+        && request.resource.data.email == requestId
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.keys().hasOnly(['email', 'uid', 'name', 'status', 'requestedAt']);
+      allow delete: if managesStaff();
+    }
+
+    // payment confirmation prompts: the owner and admins answer, the office that recorded it can read
+    match /paymentChecks/{checkId} {
+      allow read: if signedIn() && (
+        (isAdminHere() && resource.data.orgId == currentUser().orgId)
+        || resource.data.recordedBy == myEmail()
+      );
+      allow create: if signedIn() && !isDisabled()
+        && request.resource.data.orgId == currentUser().orgId
+        && request.resource.data.decision == 'pending'
+        && request.resource.data.open == true;
+      allow update: if signedIn() && isAdminHere()
+        && resource.data.orgId == currentUser().orgId
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['decision','open','snoozeUntil','decidedBy','decidedAt']);
       allow delete: if false;
     }
 

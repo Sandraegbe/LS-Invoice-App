@@ -19,8 +19,9 @@
  * refused and when.
  */
 
-import { dropPending, putPending, readPending } from '../lib/blobstore'
+import { blobIdFor, dropPending, putPending, readPending } from '../lib/blobstore'
 import { firestoreDb } from '../lib/firebase'
+import { compressPicture } from '../lib/image'
 import { DriveError, MAX_FILE_BYTES, TOO_LARGE_MESSAGE, plainReason, uploadToDrive, type FolderKey } from './drive'
 import { SharedDriveError, SUB_FOLDER_KEYS, ensureSubFolders, findSharedFile, loadSubFolders, sharedReadiness } from './driveShared'
 import { findOffice, officeOfRecord, writingOffice } from './offices'
@@ -89,9 +90,10 @@ export interface SyncJob {
  * listener, so the waiting / syncing / failed list and its count are the same everywhere, within a
  * second, with no refresh.
  *
- * What is NOT moved is the file's own bytes: a waiting attachment is still kept in the browser's
- * own database (blobstore) because it is a file, not a record — the invoice screen says "Attach it
- * again on the invoice" if that copy is missing.
+ * What is NOT in that document is the file's own bytes: a waiting attachment is kept as its own
+ * record beside it, `syncQueues/{officeId}/files/{blobId}` (see src/lib/blobstore.ts), so it is still
+ * there after a reload, on any device, and uploads when that office is connected. Nothing of it is
+ * kept in the browser.
  *
  * Nothing else about how syncing works has changed: the same keys, the same one-write rule, the
  * same five tries, the same 120 kept.
@@ -232,8 +234,9 @@ export async function watchQueues(officeIds: string[]): Promise<() => void> {
   }
 }
 
-function newId(): string {
-  return `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+function newId(officeId = ''): string {
+  const office = officeId ? `${officeId}~` : ''
+  return `${office}job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 }
 
 interface CommonJob {
@@ -293,6 +296,9 @@ export async function enqueueText(
     (job) => job.status === 'synced' && job.fileName === input.fileName && job.sha256 === hash,
   )
   if (duplicate) return null
+  // The same bytes under the same name that Drive already holds are never sent again, even after
+  // the old job has been trimmed from the list.
+  if (readDone()[`${hash}:${input.fileName}`]) return null
   const job: SyncJob = {
     id: newId(),
     invoiceNo: input.invoiceNo,
@@ -318,6 +324,63 @@ export async function enqueueText(
   // Phase 41: nothing at all is asked of Google from a browser any more. The copy is sent to the
   // key keeper, which holds the key for the sub accounts' own Google account.
   return job
+}
+
+/**
+ * ITEM 13 — A SUB ACCOUNT'S OWN WAITING FILES, PUT BACK IN ITS OWN LIST.
+ *
+ * The person's complaint was that invoices they already raised (LOS-2026-0015, LOS-2026-0011 and a
+ * shipment or two) had no line in their own office's waiting list, because nothing had ever queued
+ * them: the queue only ever held what a press on this device created. So the office looked empty even
+ * though its records existed.
+ *
+ * This is the backfill. For one office — never for "all offices", and never with an empty id — it
+ * walks the invoices this device can see, keeps the ones belonging to that office, and queues a record
+ * copy for each that has no copy owed yet. Its folder comes from the office's own set, and the job is
+ * a one-write job keyed `backfill:<no>`, so running it twice, or on a second device, adds nothing.
+ *
+ * It uploads nothing and it asks Google nothing: it only writes the job into `syncQueues/{officeId}`,
+ * where the card's waiting count reads it. The upload happens when someone presses Sync now with that
+ * office connected, exactly as for any other waiting file.
+ */
+const backfilledOffices = new Set<string>()
+
+export async function ensureQueuedForOffice(officeId: string, writtenBy = ''): Promise<number> {
+  if (!officeId) return 0
+  // Once per office per visit: opening the Drive card again must not walk every invoice again.
+  if (backfilledOffices.has(officeId)) return 0
+  let invoices: ReturnType<typeof listInvoices> = []
+  try {
+    invoices = listInvoices()
+  } catch {
+    return 0
+  }
+  // The invoices have not loaded yet: try again on the next call rather than marking it done.
+  if (invoices.length === 0) return 0
+  backfilledOffices.add(officeId)
+  // An invoice whose own record says everything is in the Drive is never queued again. This is the
+  // lasting memory: the queue itself forgets old finished jobs, the invoice does not.
+  const mine = invoices.filter(
+    (invoice) =>
+      (invoice.officeId || invoice.office?.officeId) === officeId &&
+      (invoice as unknown as { driveSyncStatus?: string }).driveSyncStatus !== 'synced',
+  )
+  let added = 0
+  for (const invoice of mine) {
+    const job = await enqueueText({
+      invoiceNo: invoice.number,
+      officeId,
+      folder: 'incomingInvoices',
+      fileName: `${invoice.number}.json`,
+      mimeType: 'application/json',
+      label: `${invoice.number} record`,
+      text: JSON.stringify(invoice),
+      key: `backfill:${invoice.number}`,
+      writtenBy,
+    })
+    if (job) added += 1
+  }
+  return added
 }
 
 /** The hash of a file's bytes, as the recorders compute it elsewhere. */
@@ -348,8 +411,12 @@ async function hashText(text: string): Promise<string> {
 }
 
 /**
- * Queue a file. The bytes go to the browser's database, not into the settings store, and the
- * hash is what stops an unchanged file being uploaded a second time.
+ * Queue a file. Its bytes go to that office's own waiting list in Firestore (see blobstore.ts), so
+ * they survive a reload and travel with the office rather than the device. The hash is what stops an
+ * unchanged file being uploaded a second time.
+ *
+ * ITEM 19 adds two rules here: a picture is compressed to under 700 KB before it is stored, and a
+ * video is never stored — it becomes a link on the invoice instead.
  */
 export async function enqueueBlob(
   input: CommonJob & { blob: Blob; sha256: string },
@@ -361,15 +428,48 @@ export async function enqueueBlob(
   const duplicate = jobs.find((job) => job.fileName === input.fileName && job.sha256 === input.sha256)
   if (duplicate) return null
 
+  const officeId = subAccountOf(input)
+
+  // ITEM 19 — a video is added as a link, never as a file. Nothing is stored and the line says so.
+  if (input.mimeType.startsWith('video/')) {
+    const now = new Date().toISOString()
+    const asLink: SyncJob = {
+      id: newId(officeId),
+      invoiceNo: input.invoiceNo,
+      officeId,
+      kind: 'video',
+      folder: input.folder,
+      fileName: input.fileName,
+      mimeType: input.mimeType,
+      label: input.label,
+      sha256: input.sha256,
+      size: input.blob.size,
+      status: 'failed',
+      attempts: MAX_AUTO_TRIES,
+      error: 'A video is added to the invoice as a link, never stored as a file. Paste the link on the invoice instead.',
+      createdAt: now,
+      nextTryAt: now,
+      syncedAt: null,
+      failedAt: now,
+      missing: false,
+      blobId: '',
+      key: input.key,
+      writtenBy: input.writtenBy,
+    }
+    writeQueue([...jobs, asLink])
+    announce()
+    return asLink
+  }
+
   // 20 MB is the ceiling for every file, checked here so it is refused before anything is sent:
   // no bytes are kept, no upload is tried, and the line says exactly why, with the time.
   if (input.blob.size > MAX_FILE_BYTES) {
     const now = new Date().toISOString()
     const refused: SyncJob = {
-      id: newId(),
+      id: newId(officeId),
       invoiceNo: input.invoiceNo,
-      officeId: subAccountOf(input),
-      kind: input.folder === 'images' ? 'image' : input.folder === 'videos' ? 'video' : input.mimeType === 'application/pdf' ? 'pdf' : 'record',
+      officeId,
+      kind: input.folder === 'images' ? 'image' : input.mimeType === 'application/pdf' ? 'pdf' : 'record',
       folder: input.folder,
       fileName: input.fileName,
       mimeType: input.mimeType,
@@ -393,8 +493,10 @@ export async function enqueueBlob(
     return refused
   }
 
-  const id = newId()
-  const kept = await putPending(id, input.blob)
+  /* ITEM 19 — a picture is brought under 700 KB before it becomes a Firestore record. */
+  const stored = await compressPicture(input.blob)
+  const id = blobIdFor(officeId, `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`)
+  const kept = await putPending(id, stored, input.fileName)
   const job: SyncJob = {
     id,
     invoiceNo: input.invoiceNo,

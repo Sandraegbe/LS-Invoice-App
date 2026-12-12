@@ -142,6 +142,92 @@ export function currentUser(): SignedInUser | null {
   return readStore()
 }
 
+/**
+ * PART 1 — A RELOAD MUST NOT SIGN ANYBODY OUT.
+ *
+ * The app's own record of who is signed in lives in memory and dies with the tab, so every hard
+ * refresh used to fall back to the landing page even though Firebase still held a valid token. This
+ * asks Firebase who is signed in — waiting for its first answer, because restoring the token from the
+ * browser is asynchronous — and then reads that person's profile again, so the role, the permissions
+ * and the business are the database's current answer and not a stale copy.
+ *
+ * Returns null when nobody is signed in, when Firebase is not configured (the local fallback), or when
+ * the account has since been switched off. It never shows a landing page unless it really is nobody.
+ */
+export async function restoreSession(): Promise<SignedInUser | null> {
+  const known = readStore()
+  if (known) return known
+
+  const auth = await firebaseAuth()
+  if (!auth) return null
+
+  try {
+    const { onAuthStateChanged } = await import('firebase/auth')
+    const account = await new Promise<{ uid: string; email: string | null; name: string | null; verified: boolean } | null>(
+      (resolve) => {
+        let settled = false
+        let stop: (() => void) | null = null
+        const answer = (value: { uid: string; email: string | null; name: string | null; verified: boolean } | null) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+          /* One-off question, not a screen: the subscription is dropped as soon as it has answered. */
+          if (typeof stop === 'function') stop()
+        }
+        stop = onAuthStateChanged(
+          auth,
+          (user) =>
+            answer(
+              user
+                ? {
+                    uid: user.uid,
+                    email: user.email,
+                    name: user.displayName,
+                    verified: user.emailVerified,
+                  }
+                : null,
+            ),
+          () => answer(null),
+        )
+      },
+    )
+    if (!account) return null
+
+    const user = await loadProfile({
+      uid: account.uid,
+      email: account.email ?? '',
+      name: account.name ?? '',
+      mayCreate: false,
+      verified: account.verified,
+    })
+    writeStore(user)
+    return user
+  } catch {
+    // A refused profile read (switched-off account, a rule, no network) leaves the app on its sign-in
+    // card rather than half-open.
+    return null
+  }
+}
+
+/**
+ * STEP 0, ITEM 3 — WHY THE LAST SESSION ENDED.
+ *
+ * Kept in memory for one screen only (never in the browser's storage): the shell writes a line here
+ * just before it signs a person out because their access was switched off, and the sign-in card
+ * reads it once and clears it.
+ */
+let accessOffLine = ''
+
+export function setAccessOffLine(line: string): void {
+  accessOffLine = line
+}
+
+export function takeAccessOffLine(): string {
+  const line = accessOffLine
+  accessOffLine = ''
+  return line
+}
+
 export function rememberedEmail(): string {
   try {
     return cleanText(window.localStorage.getItem(REMEMBER_KEY) ?? '', 254)

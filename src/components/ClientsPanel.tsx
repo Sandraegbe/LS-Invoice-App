@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { DraftCard } from './DraftCard'
 import { formatDateDDMMYYYY, formatNaira, PHONE_MESSAGE, phoneProblem } from '../lib/format'
@@ -8,17 +8,18 @@ import {
   HEARD_ABOUT,
   heldItems,
   loadClients,
+  watchClients,
   releaseItemsFifo,
   saveClient,
   setDemurrageDecision,
   findClientByPhone,
   type Client,
 } from '../data/clients'
-import { listInvoices, useInvoicesVersion, type Invoice } from '../data/invoices'
+import { listInvoices, byRaisedNewestFirst, useInvoicesVersion, type Invoice } from '../data/invoices'
 import { can } from '../data/users'
-import { ALL_OFFICES, NO_SUB_ACCOUNT, officeOfRecord, selectedOffice } from '../data/offices'
 import type { SignedInUser } from '../data/auth'
 import { useDraft, useScrollMemory } from '../lib/drafts'
+import { SearchBox } from './SearchBox'
 
 interface ClientsPanelProps {
   user: SignedInUser
@@ -39,8 +40,8 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
   const [tick, setTick] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  /** PHASE 20, ITEM 1: while every sub account is on the screen, a client with none says so. */
-  const markingNone = selectedOffice() === ALL_OFFICES
+  /** The form to add a client opens on tap. */
+  const [adding, setAdding] = useState(false)
 
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
@@ -79,6 +80,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
     },
   })
   useScrollMemory(user.email, 'clients', view.loaded)
+  const formOpen = adding
   const draftNote = clientDraft.waiting
     ? 'The client being typed is kept on this device.'
     : null
@@ -89,9 +91,14 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
 
   // The list is read from the clients collection, never from the Drive: a Drive that is
   // down cannot hide a client, and a failed read says so instead of showing "no clients".
+  //
+  // ITEM 6: "Loading…" is shown for the first read only. It used to be set on every read, so every
+  // tick tore the whole client list out of the page and built it again — which lost the search box's
+  // caret and the scroll position. Now a later read updates the rows in place.
+  const clientListLoaded = useRef(false)
   useEffect(() => {
     let live = true
-    setReading(true)
+    if (!clientListLoaded.current) setReading(true)
     void loadClients(user.orgId).then((answer) => {
       if (!live) return
       if (answer.ok) {
@@ -100,6 +107,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
       } else {
         setReadError(answer.error)
       }
+      clientListLoaded.current = true
       setReading(false)
     })
     return () => {
@@ -107,16 +115,39 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
     }
   }, [user.orgId, tick])
 
-  const shown = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    if (!needle) return clients
-    return clients.filter(
-      (client) =>
-        client.name.toLowerCase().includes(needle) ||
-        client.phone.includes(needle) ||
-        client.email.toLowerCase().includes(needle),
-    )
-  }, [clients, query])
+  /*
+   * ITEM 18 — the list is LIVE. The read above paints it for the first time; this keeps it right as the
+   * collection changes on this device or any other, and it never blanks the list while it waits.
+   */
+  useEffect(() => {
+    let live = true
+    let stop: (() => void) | null = null
+    void (async () => {
+      try {
+        const off = await watchClients(
+          user.orgId,
+          (found) => {
+            if (!live) return
+            setClients(found)
+            setReadError(null)
+            clientListLoaded.current = true
+            setReading(false)
+          },
+          () => {
+            /* a refused listener leaves the rows the read above painted exactly as they are */
+          },
+        )
+        if (live) stop = off
+        else off()
+      } catch {
+        /* no listener: the rows loadClients read stay as they are */
+      }
+    })()
+    return () => {
+      live = false
+      stop?.()
+    }
+  }, [user.orgId, tick])
 
   /**
    * PHASE 31, ITEM 2 — every client's invoices, read from the invoices collection. The screen reads
@@ -133,10 +164,43 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
       else map.set(invoice.clientId, [invoice])
     }
     for (const bucket of map.values()) {
-      bucket.sort((a, b) => (a.issuedAt === b.issuedAt ? 0 : a.issuedAt < b.issuedAt ? 1 : -1))
+      // ITEM 7: each client's invoices, newest day first and, on the same day, latest raised first —
+      // the same order every other list uses. This was a text comparison on the date alone.
+      bucket.sort(byRaisedNewestFirst)
     }
     return map
   }, [user.orgId, tick, live])
+
+  /**
+   * ITEM 7 — CLIENTS BY THEIR MOST RECENT INVOICE. The collection is read in name order, which is
+   * right for a picker but wrong for a work list: this screen puts whoever was invoiced last at the
+   * top. Each bucket is already newest first, so its first entry is that client's latest invoice,
+   * and a client with no invoice yet sorts after everyone who has one, by name.
+   */
+  const inDateOrder = useMemo(() => {
+    const newest = (client: Client) => byClient.get(client.id)?.[0] ?? null
+    return [...clients].sort((left, right) => {
+      const a = newest(left)
+      const b = newest(right)
+      if (a && b) {
+        const byDate = byRaisedNewestFirst(a, b)
+        if (byDate !== 0) return byDate
+      } else if (a) return -1
+      else if (b) return 1
+      return left.name.localeCompare(right.name)
+    })
+  }, [clients, byClient])
+
+  const listed = useMemo(() => {
+    const needle = query.trim().toLowerCase()
+    if (!needle) return inDateOrder
+    return inDateOrder.filter(
+      (client) =>
+        client.name.toLowerCase().includes(needle) ||
+        client.phone.includes(needle) ||
+        client.email.toLowerCase().includes(needle),
+    )
+  }, [inDateOrder, query])
 
   async function addClient() {
     setError(null)
@@ -146,6 +210,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
       setName('')
       setPhone('')
       setAddress('')
+      setAdding(false)
       setOpenId(saved.client.id)
       if (saved.cloudError) setError(saved.cloudError)
       else setNotice(`${saved.client.name} is on the list.`)
@@ -173,7 +238,10 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
         <DraftCard
           thing="client"
           savedAt={clientDraft.savedAt}
-          onContinue={() => void clientDraft.restoreNow()}
+          onContinue={() => {
+            void clientDraft.restoreNow()
+            setAdding(true)
+          }}
           onDelete={async () => {
             await clientDraft.discard()
             setName('')
@@ -189,8 +257,27 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
         />
       ) : null}
 
+      {!formOpen ? (
+        <button
+          type="button"
+          className="flex w-full items-center justify-between gap-2 rounded-[8px] border border-line bg-white px-3 py-2 text-left"
+          aria-expanded={false}
+          onClick={() => setAdding(true)}
+        >
+          <span className="text-[14px] font-semibold text-ink">Add a client</span>
+          <span className="text-[12px] text-muted">Open</span>
+        </button>
+      ) : (
       <div className="app-card">
-        <h2 className="text-[17px] font-semibold text-ink">Add a client</h2>
+        <button
+          type="button"
+          className="flex w-full items-center justify-between gap-2 text-left"
+          aria-expanded
+          onClick={() => setAdding(false)}
+        >
+          <h2 className="text-[15px] font-semibold text-ink">Add a client</h2>
+          <span className="text-[12px] text-muted">Close</span>
+        </button>
         {draftNote ? <p className="mt-1 text-[11px] text-muted">{draftNote}</p> : null}
         <div className="mt-2 flex flex-col gap-2">
           <label className="block">
@@ -230,12 +317,14 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
               type="button"
               className="btn-line admin-small"
               onClick={() => {
-                if (!name.trim() && !phone.trim() && !address.trim()) return
-                const sure = window.confirm('Discard this new client? What has been typed will not be kept.')
-                if (!sure) return
+                if (name.trim() || phone.trim() || address.trim()) {
+                  const sure = window.confirm('Discard this new client? What has been typed will not be kept.')
+                  if (!sure) return
+                }
                 setName('')
                 setPhone('')
                 setAddress('')
+                setAdding(false)
                 void clientDraft.discard()
               }}
             >
@@ -244,23 +333,21 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
           </div>
         </div>
       </div>
+      )}
 
-      <label className="inv-search">
-        <Icon name="people" size={15} className="text-muted" />
-        <span className="sr-only">Search clients</span>
-        <input
-          type="search"
-          value={query}
-          placeholder="Name or number"
-          onChange={(event) => setQuery(event.target.value)}
-        />
-      </label>
+      {/* ITEM 8 — the same search box as every other section, under the title above the list. */}
+      <SearchBox
+        value={query}
+        onChange={setQuery}
+        placeholder="Search clients"
+        count={query.trim() ? listed.length : undefined}
+      />
 
       {error ? (
-        <p className="rounded-[6px] border border-gold-deep bg-gold-wash px-3 py-2 text-[13px] leading-5 text-ink">{error}</p>
+        <p className="rounded-[6px] border border-gold-deep bg-gold-wash px-2 py-1 text-[12px] leading-4 text-ink">{error}</p>
       ) : null}
       {notice ? (
-        <p className="rounded-[6px] border border-line bg-gold-wash px-3 py-2 text-[13px] leading-5 text-ink">{notice}</p>
+        <p className="rounded-[6px] border border-line bg-gold-wash px-2 py-1 text-[12px] leading-4 text-ink">{notice}</p>
       ) : null}
 
       {readError ? (
@@ -278,7 +365,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
       ) : clients.length === 0 ? (
         <div className="app-card">
           <h3 className="text-[15px] font-semibold text-ink">
-            {query.trim() !== '' ? 'Nothing matches that' : 'No clients yet'}
+            {query.trim() !== '' ? 'No match' : 'No clients yet'}
           </h3>
           <p className="mt-1 text-[13px] leading-5 text-body">
             {query.trim() !== ''
@@ -288,7 +375,7 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
         </div>
       ) : (
         <ul className="flex flex-col gap-2">
-          {shown.map((client) => {
+          {listed.map((client) => {
             const held = heldItems(client)
             const isOpen = openId === client.id
             // PHASE 31, ITEM 2: their invoices, their touch count and what they still owe.
@@ -310,9 +397,6 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
                     <span className="block text-[12px] text-muted">{client.phone}</span>
                   </span>
                   <span className="text-[12px] text-muted">
-                    {markingNone && officeOfRecord(client.officeId) === '' ? (
-                      <span className="mr-2 rounded-full border border-line px-2 py-[1px]">{NO_SUB_ACCOUNT}</span>
-                    ) : null}
                     {held.length > 0 ? `${held.length} held` : null}
                   </span>
                 </button>
@@ -509,9 +593,6 @@ export function ClientsPanel({ user, onOpenInvoice }: ClientsPanelProps) {
         </ul>
       )}
 
-      <p className="text-[11px] leading-4 text-muted">
-        A number from any country is welcome, typed any way you like; it is saved as it is meant to be dialled.
-      </p>
     </div>
   )
 }

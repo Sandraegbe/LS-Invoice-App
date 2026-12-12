@@ -3,6 +3,7 @@ import { Icon, type IconName } from './Icon'
 import { Logo } from './Logo'
 import type { NavTile } from './Dashboard'
 import type { Route } from '../lib/router'
+import { BUILD_STAMP } from '../version'
 
 /** One screen inside an expandable group — always a screen that exists. */
 export interface MenuLink {
@@ -40,7 +41,7 @@ interface SideMenuProps {
  * expandable groups. Sign out is not here: the top bar carries the one Sign out of the screen.
  */
 export function SideMenu({ open, tiles, groups, onTile, onLink, onHome, onClose }: SideMenuProps) {
-  const [expanded, setExpanded] = useState<string | null>(groups[0]?.id ?? null)
+  const [expanded, setExpanded] = useState<string | null>(null)
 
   return (
     <>
@@ -100,6 +101,11 @@ export function SideMenu({ open, tiles, groups, onTile, onLink, onHome, onClose 
             })}
           </nav>
         </div>
+
+        {/* ITEM 21 — the build stamp, for everyone, at the very bottom of the menu. The same
+            component is the phone's slide-in menu, so both show it. Small grey text: compare it
+            with the live site to be sure a deploy really reached the app. */}
+        <p className="app-drawer__version">Version {BUILD_STAMP}</p>
       </aside>
     </>
   )

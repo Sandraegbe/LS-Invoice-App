@@ -37,47 +37,28 @@ const PEN = 2.5
 
 const STROKES_KEY = 'ls-invoice.sign-strokes'
 
+/**
+ * ITEM 19 — NOTHING IS KEPT IN THE BROWSER.
+ *
+ * The half-drawn signature used to sit in sessionStorage so it survived moving between sections. It
+ * now lives in this module's own map, which is gone the moment the tab is closed: an unfinished
+ * drawing is a draft, and a draft is memory-only in this app.
+ */
+const strokeCache = new Map<string, SignStroke[]>()
+
 function readStrokes(memoryKey: string): SignStroke[] {
-  try {
-    const raw = window.sessionStorage.getItem(`${STROKES_KEY}:${memoryKey}`)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    const out: SignStroke[] = []
-    for (const item of parsed) {
-      if (!item || !Array.isArray(item.points)) continue
-      const points = item.points
-        .filter(
-          (point: unknown): point is { x: number; y: number } =>
-            Boolean(point) &&
-            typeof (point as { x?: unknown }).x === 'number' &&
-            typeof (point as { y?: unknown }).y === 'number',
-        )
-        .map((point: { x: number; y: number }) => ({ x: point.x, y: point.y }))
-      if (points.length) out.push({ points })
-    }
-    return out
-  } catch {
-    return []
-  }
+  return strokeCache.get(`${STROKES_KEY}:${memoryKey}`) ?? []
 }
 
 function writeStrokes(memoryKey: string, strokes: SignStroke[]): void {
-  try {
-    if (strokes.length === 0) window.sessionStorage.removeItem(`${STROKES_KEY}:${memoryKey}`)
-    else window.sessionStorage.setItem(`${STROKES_KEY}:${memoryKey}`, JSON.stringify(strokes))
-  } catch {
-    /* storage blocked: the drawing lives in the open screen only */
-  }
+  const key = `${STROKES_KEY}:${memoryKey}`
+  if (strokes.length === 0) strokeCache.delete(key)
+  else strokeCache.set(key, strokes)
 }
 
 /** Rub out the unfinished drawing kept for the visit, once the collection it belonged to is saved. */
 export function clearSignStrokes(memoryKey: string): void {
-  try {
-    window.sessionStorage.removeItem(`${STROKES_KEY}:${memoryKey}`)
-  } catch {
-    /* storage blocked: nothing was kept to clear */
-  }
+  strokeCache.delete(`${STROKES_KEY}:${memoryKey}`)
 }
 
 /** One stroke as a smooth line: straight joins become curves, so it reads as a pen, not a ruler. */

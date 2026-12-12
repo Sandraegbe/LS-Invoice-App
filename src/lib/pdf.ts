@@ -25,6 +25,10 @@ export interface PdfLine {
   rateKobo: number
   amountKobo: number
   notPaid?: boolean
+  /** This item's own service level: 'express' prints its days and fee under it; standard prints nothing extra. */
+  speed?: string
+  expressDays?: number
+  expressAmountKobo?: number
 }
 
 export interface PdfPhoto {
@@ -111,6 +115,23 @@ const MM = (mm: number) => (mm * 72) / 25.4
 /** A 12 mm margin all round; every block is laid out across the width left between them. */
 const MARGIN = MM(12)
 const USABLE_WIDTH = PAGE_WIDTH - MARGIN * 2
+
+/*
+ * ITEM 5 — THE FRAME'S OWN NUMBERS, AND WHY THEY CANNOT MOVE ANYTHING.
+ *
+ * The invoice is laid out inside a 12 mm margin. The frame lives in the outer 7 mm of the page: the
+ * bands at the very top and bottom are 6 mm deep, and the two rectangles sit at 3 mm and 5 mm in.
+ * Nothing the body draws comes within 12 mm of an edge, so every existing measurement — the table,
+ * the totals, the Authorised Signatory row with the signature on the same line, the PAID stamp —
+ * stays exactly where it was. Only the paper around it changed.
+ */
+const FRAME_OUTER = MM(3)
+const FRAME_INNER = MM(5)
+const BAND_DEPTH = MM(6)
+/** The gold of the frame, taken from the app's own palette (#c8a24a) as PDF colour units. */
+const GOLD_RGB = '0.784 0.635 0.290'
+/** The ink black (#0b0b0b), the same in PDF colour units. */
+const INK_RGB = '0.043 0.043 0.043'
 
 /**
  * The PAID stamp: 50 mm across on paper, turned eight degrees, sitting inside a reserved box the
@@ -258,7 +279,33 @@ class Writer {
   }
 
   box(x: number, y: number, width: number, height: number, fill = '0.98 0.97 0.94') {
-    this.parts.push(`${fill} rg ${x.toFixed(2)} ${y.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)} re f`)
+    // q … Q keeps this fill colour to itself, so the text drawn after it stays the ink colour.
+    this.parts.push(`q ${fill} rg ${x.toFixed(2)} ${y.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)} re f Q`)
+  }
+
+  /**
+   * ITEM 5 — a STROKED RECTANGLE, for the invoice's frame.
+   *
+   * The frame is drawn, not filled: a thin outline in gold (or in the ink black), laid in the margin
+   * around the page. Every measurement is in the margin the body never uses, so the table, the totals,
+   * the signature row and the stamp keep their exact positions.
+   */
+  frame(x: number, y: number, width: number, height: number, thickness = 0.8, color = GOLD_RGB) {
+    this.parts.push(
+      `${color} RG ${thickness.toFixed(2)} w ${x.toFixed(2)} ${y.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)} re S`,
+    )
+  }
+
+  /** A single straight line in any colour — the gold rules on the frame and the two bands. */
+  line(x: number, y: number, width: number, thickness = 0.7, color = GOLD_RGB) {
+    this.parts.push(
+      `${color} RG ${thickness.toFixed(2)} w ${x.toFixed(2)} ${y.toFixed(2)} m ${(x + width).toFixed(2)} ${y.toFixed(2)} l S`,
+    )
+  }
+
+  /** A filled band of one colour — the black strip along the top and bottom edges of the page. */
+  band(x: number, y: number, width: number, height: number, color = INK_RGB) {
+    this.parts.push(`q ${color} rg ${x.toFixed(2)} ${y.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)} re f Q`)
   }
 
   image(name: string, x: number, y: number, width: number, height: number) {
@@ -364,6 +411,51 @@ function bytesToBinary(bytes: Uint8Array): string {
 }
 
 /**
+ * ITEM 5 — THE FRAME ROUND THE EDGE OF EVERY PAGE.
+ *
+ * A slim black rectangle at the very edge, a thin gold one just inside it, a black band across the
+ * top with a gold rule beneath and the same band across the bottom with its gold rule above, and a
+ * refined L at each corner. Every number here is inside the outer 7 mm, which is the part of the
+ * page the 12 mm layout margin never reaches — so nothing in the body moves by so much as a point.
+ */
+function decoratePage(writer: Writer): void {
+  const width = PAGE_WIDTH
+  const height = PAGE_HEIGHT
+
+  // the bands at the two edges, each with its own gold rule on the inside edge
+  writer.band(0, height - BAND_DEPTH, width, BAND_DEPTH, INK_RGB)
+  writer.line(0, height - BAND_DEPTH - 1.1, width, 0.7, GOLD_RGB)
+  writer.band(0, 0, width, BAND_DEPTH, INK_RGB)
+  writer.line(0, BAND_DEPTH + 1.1, width, 0.7, GOLD_RGB)
+
+  // the frame itself: black at the edge, one hairline of gold inset inside it
+  writer.frame(FRAME_OUTER, FRAME_OUTER, width - FRAME_OUTER * 2, height - FRAME_OUTER * 2, 1.1, INK_RGB)
+  writer.frame(FRAME_INNER, FRAME_INNER, width - FRAME_INNER * 2, height - FRAME_INNER * 2, 0.45, GOLD_RGB)
+
+  // four corner accents: a longer arm along the sides, a shorter one along the top and bottom
+  const inset = FRAME_INNER + 2
+  const along = MM(15)
+  const across = MM(9)
+  const corner = 1.5
+  const corners: { x: number; y: number; dx: number; dy: number }[] = [
+    { x: inset, y: inset, dx: 1, dy: 1 },
+    { x: width - inset, y: inset, dx: -1, dy: 1 },
+    { x: inset, y: height - inset, dx: 1, dy: -1 },
+    { x: width - inset, y: height - inset, dx: -1, dy: -1 },
+  ]
+  corners.forEach((c) => {
+    const x2 = c.x + c.dx * along
+    writer.parts.push(
+      `${GOLD_RGB} RG ${corner.toFixed(2)} w ${c.x.toFixed(2)} ${c.y.toFixed(2)} m ${x2.toFixed(2)} ${c.y.toFixed(2)} l S`,
+    )
+    const y2 = c.y + c.dy * across
+    writer.parts.push(
+      `${GOLD_RGB} RG ${corner.toFixed(2)} w ${c.x.toFixed(2)} ${c.y.toFixed(2)} m ${c.x.toFixed(2)} ${y2.toFixed(2)} l S`,
+    )
+  })
+}
+
+/**
  * Build the paid invoice as a PDF. Only the lines being paid for are printed; a line marked
  * "not paid" is left off and says so in the totals note.
  */
@@ -372,6 +464,9 @@ export async function buildInvoicePdf(input: PdfInput): Promise<Blob> {
   const pages: string[] = []
 
   const flush = () => {
+    // ITEM 5: the frame is drawn as each page closes, so a two-page invoice has it on both sheets
+    // and the client's copy carries the same frame as the invoice it came from.
+    decoratePage(writer)
     pages.push(writer.parts.join('\n'))
     writer.parts = []
   }
@@ -460,9 +555,20 @@ export async function buildInvoicePdf(input: PdfInput): Promise<Blob> {
     ]
       .filter(Boolean)
       .join(' — ')
+    // An Express item says so on its own, with its own days and fee; a Standard item adds nothing.
+    const expressLine =
+      line.speed === 'express'
+        ? [
+            'Express',
+            line.expressDays ? `${line.expressDays} ${line.expressDays === 1 ? 'day' : 'days'}` : '',
+            line.expressAmountKobo && line.expressAmountKobo > 0 ? money(line.expressAmountKobo) : '',
+          ]
+            .filter(Boolean)
+            .join(' - ')
+        : ''
     const serviceRows = wrap(serviceLine || 'Service', 8.5, columns.qty - columns.service - 8)
     const itemRows = itemLine ? wrap(itemLine, 8, columns.qty - columns.service - 8).slice(0, 3) : []
-    const height = 12 + serviceRows.length * 10 + itemRows.length * 9
+    const height = 12 + serviceRows.length * 10 + itemRows.length * 9 + (expressLine ? 9 : 0)
 
     // A row is drawn whole or not at all: if it does not fit above the margin it moves to a new
     // page, whose letterhead and column headings are drawn first.
@@ -478,6 +584,10 @@ export async function buildInvoicePdf(input: PdfInput): Promise<Blob> {
     }
     for (const row of itemRows) {
       writer.text(columns.service, cursor, 8, row, false, 0.35)
+      cursor -= 9
+    }
+    if (expressLine) {
+      writer.text(columns.service, cursor, 8, expressLine, true, 0.25)
       cursor -= 9
     }
     writer.text(columns.qty, y, 8.5, String(line.quantity))
@@ -508,22 +618,23 @@ export async function buildInvoicePdf(input: PdfInput): Promise<Blob> {
     }
   }
   if (input.totals.demurrageKobo > 0) totalRow('Demurrage', money(input.totals.demurrageKobo))
-  // PHASE 50, ITEM 2: the Express fee, on its own line just above the total.
+  // ITEM 4: the Express service, on its own line just above the total, worded exactly as the screen
+  // and the client's copy word it — "Express service (N days)" — with the fee it carries.
   if (input.totals.expressKobo !== undefined && input.totals.expressKobo > 0) {
+    const days = input.totals.expressDays
     totalRow(
-      input.totals.expressDays !== undefined
-        ? `Express fee (${input.totals.expressDays} days)`
-        : 'Express fee',
+      days !== undefined ? `Express service (${days} ${days === 1 ? 'day' : 'days'})` : 'Express service',
       money(input.totals.expressKobo),
     )
   }
-  writer.rule(columns.rate - 60, y + 6, PAGE_WIDTH - MARGIN - (columns.rate - 60), 0.7)
+  writer.rule(columns.rate - 60, y + 9, PAGE_WIDTH - MARGIN - (columns.rate - 60), 0.7)
   totalRow('TOTAL', money(input.totals.totalKobo), true)
   totalRow(input.paidOn ? `Paid on ${input.paidOn}` : 'Paid', money(input.totals.paidKobo))
   totalRow('Balance', money(input.totals.balanceKobo), true)
 
   if (input.note) {
-    for (const line of wrap(input.note, 8, 300).slice(0, 2)) {
+    // The whole note across the page, up to three lines, so a thank-you and the demurrage reminder both fit.
+    for (const line of wrap(input.note, 8, USABLE_WIDTH).slice(0, 3)) {
       writer.text(MARGIN, y - 2, 8, line, false, 0.4)
       y -= 9
     }
@@ -670,6 +781,9 @@ export async function buildReportPdf(input: ReportPdfInput): Promise<Blob> {
   const writer = new Writer()
   const pages: string[] = []
   const flush = () => {
+    // ITEM 5: the frame is drawn as each page closes, so a two-page invoice has it on both sheets
+    // and the client's copy carries the same frame as the invoice it came from.
+    decoratePage(writer)
     pages.push(writer.parts.join('\n'))
     writer.parts = []
   }

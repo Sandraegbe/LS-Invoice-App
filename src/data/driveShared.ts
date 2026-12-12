@@ -651,6 +651,66 @@ export async function connectMissingOfficeFolders(
 /* ---------------------------------------------------------------- the folders of one sub account */
 
 /**
+ * ITEM 12 — MAKE ONE OFFICE'S RECORD AGREE WITH THE WORKER, FOR THAT OFFICE ONLY.
+ *
+ * The Worker is the only thing that really knows whether it holds a Google key for an office, so its
+ * answer for that office (`/subaccounts/status?officeId=…`) is the truth and the Firestore document is
+ * only a copy for display. The two drift; this puts them back:
+ *
+ *   · Worker NOT connected, but the office's record carries an address
+ *       → the record is stale (it used to be written by the "connect everything" loop), so that ONE
+ *         document, driveConnections/{officeId}, is deleted. No other office is touched. Nothing else
+ *         in Firestore is ever deleted.
+ *   · Worker connected with an address, and the office's record is missing or differs
+ *       → that office's document is written with the address and the root folder.
+ *   · They already agree → nothing is written at all.
+ *
+ * It only asks about the one office it was given: no request without an officeId is ever made. A
+ * failure is swallowed by the caller, because a card must never break because a key keeper is down.
+ */
+export async function reconcileOfficeDrive(
+  officeId: string,
+  orgId: string,
+  canFix: boolean,
+): Promise<'unchanged' | 'cleared' | 'written' | 'skipped'> {
+  if (!officeId) return 'skipped'
+  const db = await firestoreDb()
+  if (!db) return 'skipped'
+  const status = await sharedStatus(officeId)
+  const { doc, getDoc, deleteDoc, setDoc, serverTimestamp } = await import('firebase/firestore')
+  const ref = doc(db, CONNECTION_COLLECTION, officeId)
+  const found = await getDoc(ref)
+  const kept = found.exists() ? (found.data() as Record<string, unknown>) : null
+  const keptEmail = String(kept?.email ?? '')
+
+  if (!status.connected) {
+    // Nothing for the Worker, something on file: a leftover. Only an owner or an admin may clear it,
+    // and only this office's own document is removed.
+    if (!keptEmail || !canFix) return 'unchanged'
+    await deleteDoc(ref)
+    return 'cleared'
+  }
+
+  const same =
+    kept !== null && keptEmail === status.email && String(kept.rootFolderId ?? '') === status.rootFolderId
+  if (same) return 'unchanged'
+  if (!canFix) return 'unchanged'
+
+  await setDoc(
+    ref,
+    {
+      orgId,
+      officeId,
+      email: status.email,
+      rootFolderId: status.rootFolderId,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true },
+  )
+  return 'written'
+}
+
+/**
  * PHASE 56 — make, or reuse, ONE sub account's own folder: a folder at the top of the Google account
  * named only with the office's invoice code ("LOS"), holding the six folders and nothing else. Called
  * straight after a sub account is saved, from the Create folders button, and from Sync now when the

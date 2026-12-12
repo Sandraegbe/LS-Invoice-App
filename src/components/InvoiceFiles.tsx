@@ -25,7 +25,7 @@ import { readPending } from '../lib/blobstore'
 import { listJobs } from '../data/sync'
 import { dayOf, lineForPhoto } from '../data/records'
 import { readSettings } from '../data/settings'
-import { isOwnerSigned, type Invoice } from '../data/invoices'
+import { type Invoice } from '../data/invoices'
 
 interface Props {
   invoice: Invoice
@@ -125,7 +125,7 @@ export function InvoiceFiles({ invoice, role, permissions }: Props) {
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = `${title === 'INVOICE' ? '' : 'receipt-'}${invoice.number}.pdf`
+      link.download = `${title === 'INVOICE' ? '' : 'Receipt - '}${(invoice.clientName || '').replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim()}${invoice.clientName ? ' - ' : ''}${invoice.number}.pdf`
       link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 30_000)
       setNotice(
@@ -239,6 +239,30 @@ export function InvoiceFiles({ invoice, role, permissions }: Props) {
  * the sheet exists. Nothing is written anywhere: the bytes are handed straight to the share sheet
  * and dropped when the sheet closes.
  */
+/** The two notes a new invoice starts with (the same words as the New invoice screen). */
+const PAID_NOTE = 'Thank you for patronising us, we appreciate you.'
+const OWING_START = 'Thank you for patronising us, we appreciate you. Please note that items kept in the office'
+
+/**
+ * The note that prints: what the invoice carries, except that the standard "collect before demurrage
+ * starts" wording is left off once nothing is owed, so a client who has paid in full gets the thank-you alone.
+ * A note somebody wrote themselves is never touched.
+ */
+export function noteForInvoice(invoice: Invoice): string {
+  const note = invoice.pleaseNote || invoice.snapshot.pleaseNote || ''
+  if (invoice.balanceKobo <= 0 && invoice.totalKobo > 0 && note.startsWith(OWING_START)) return PAID_NOTE
+  return note
+}
+
+/** One short phrase for the head of the sheet: each item has its own level, so a mixed invoice says both. */
+function serviceWords(invoice: Invoice): string {
+  const express = invoice.lines.filter((line) => line.speed === 'express').length
+  const standard = invoice.lines.length - express
+  if (express === 0) return invoice.speed === 'express' ? 'Express service' : 'Standard service'
+  if (standard === 0) return express === 1 ? '1 Express item' : `${express} Express items`
+  return `${express} Express, ${standard} Standard`
+}
+
 export async function invoicePdfBlob(invoice: Invoice, title: 'INVOICE' | 'RECEIPT' = 'INVOICE'): Promise<Blob> {
   const place = invoice.office
   const snapshot = invoice.snapshot
@@ -252,6 +276,9 @@ export async function invoicePdfBlob(invoice: Invoice, title: 'INVOICE' | 'RECEI
     rateKobo: line.rateKobo,
     amountKobo: line.amountKobo,
     notPaid: line.notPaid,
+    speed: line.speed,
+    expressDays: line.expressDays,
+    expressAmountKobo: line.expressAmountKobo,
   }))
   const photos: PdfPhoto[] = (await itemPictures(invoice)).map((row) => ({
     dataUrl: row.image,
@@ -272,12 +299,7 @@ export async function invoicePdfBlob(invoice: Invoice, title: 'INVOICE' | 'RECEI
     issuedDate: dayOf(invoice.issuedAt),
     dueDate: invoice.pickupDate ? dayOf(invoice.pickupDate) : '',
     // PHASE 50, ITEM 2: "Express, N days" beside the date, when the days were given.
-    speed:
-      invoice.speed === 'express'
-        ? invoice.expressDays !== undefined
-          ? `Express, ${invoice.expressDays} days`
-          : 'Express service'
-        : 'Standard service',
+    speed: serviceWords(invoice),
     client: {
       name: invoice.clientName,
       phone: invoice.clientPhone,
@@ -312,20 +334,14 @@ export async function invoicePdfBlob(invoice: Invoice, title: 'INVOICE' | 'RECEI
     // The signature TEXT: the name that was typed when the items were collected. The pad's picture
     // is never passed, so it cannot reach this document.
     signatureName: signedByOf(invoice),
-    // PHASE 49, ITEM 3: the letterhead's own authorized signature, read above as the file is made,
-    // and handed over only while the invoice is paid. An unpaid invoice prints the name alone.
-    // THIS TASK, ITEM 3: once the owner has signed the invoice, the owner's own signature is the one
-    // the client gets — on screen, in print, in this PDF and in the client copy alike.
-    signatureImage: isOwnerSigned(invoice)
-      ? (invoice.ownerSignature?.dataUrl ?? '')
-      : invoice.status === 'paid'
-        ? letterheadNow.signatureDataUrl
-        : '',
+    // ITEM 3: the picture is the invoice's own signature and nothing else. The letterhead fallback
+    // that used to fill this on a paid invoice is gone, so a PDF can never carry the wrong hand.
+    signatureImage: invoice.ownerSignature?.dataUrl ?? '',
     signatoryName: letterheadNow.signatoryName,
     // The stamp on the paper follows the Paid switch on the screen.
     stampOn: invoice.stampOn === true,
     photos,
-    note: invoice.pleaseNote || snapshot.pleaseNote,
+    note: noteForInvoice(invoice),
   })
   // The builder hands back either the bytes or a Blob, depending on the engine inside it.
   return made instanceof Blob ? made : new Blob([made as BlobPart], { type: 'application/pdf' })

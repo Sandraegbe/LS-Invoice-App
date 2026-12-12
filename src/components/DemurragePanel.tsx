@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Icon } from './Icon'
+import { SearchBox } from './SearchBox'
+import { PeriodPicker, inPeriod } from './PeriodPicker'
 import { DraftCard } from './DraftCard'
 import type { SignedInUser } from '../data/auth'
 import { writeAudit } from '../data/audit'
@@ -47,6 +49,13 @@ function nairaToKobo(text: string): number {
   return Number.isFinite(amount) ? Math.round(amount * 100) : 0
 }
 
+/** The day the invoice was created, the way the invoice list writes it: Dec 04. */
+function shortDay(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return new Intl.DateTimeFormat('en-US', { timeZone: 'Africa/Lagos', month: 'short', day: '2-digit' }).format(date)
+}
+
 const STATE_WORDS: Record<DemurrageFacts['state'], string> = {
   running: 'Counting',
   grace: 'Free days',
@@ -57,7 +66,9 @@ const STATE_WORDS: Record<DemurrageFacts['state'], string> = {
 }
 
 export function DemurragePanel({ user }: { user: SignedInUser }) {
-  const [tab, setTab] = useState<DemurrageTab>('active')
+  const [tab, setTab] = useState<DemurrageTab | ''>('')
+  /** The year and month being looked at ('all' is every date). */
+  const [period, setPeriod] = useState('all')
   const [tick, setTick] = useState(0)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -81,6 +92,8 @@ export function DemurragePanel({ user }: { user: SignedInUser }) {
   const [feeFor, setFeeFor] = useState<string | null>(null)
   const [feeText, setFeeText] = useState('')
   const [feeNote, setFeeNote] = useState('')
+  /** ITEM 8: what is typed in Demurrage's search box. Memory only, never reset by a read. */
+  const [find, setFind] = useState('')
 
   /**
    * UNFINISHED WORK, KEPT ON THIS DEVICE (this task). The tab the person was on, and a "Don't
@@ -88,15 +101,13 @@ export function DemurragePanel({ user }: { user: SignedInUser }) {
    * account — and come back when they return, refresh or sign in again. Nothing is sent
    * anywhere: Save still saves the decision.
    */
-  const tabDraft = useDraft<{ tab: DemurrageTab }>({
+  const tabDraft = useDraft<{ tab: DemurrageTab | '' }>({
     email: user.email,
     form: 'demurrage:tab',
     value: { tab },
-    keep: (saved) => (saved.tab ?? 'active') !== 'active',
-    restore: (saved) => {
-      // Only an admin has the Pending Decision tab, so nobody else is put on it.
-      const wanted = saved.tab ?? 'active'
-      setTab(wanted === 'pending' && !isAdmin ? 'active' : wanted)
+    keep: () => false,
+    restore: () => {
+      // The section always opens blank, so nothing is put back.
     },
   })
   const noteDraft = useDraft<{ invoiceId: string; note: string }>({
@@ -132,9 +143,36 @@ export function DemurragePanel({ user }: { user: SignedInUser }) {
   }, [invoices, clientById])
 
   const all = [...factsById]
-  const active = all.filter(([, facts]) => facts.state === 'running' || facts.state === 'grace')
-  const pending = all.filter(([, facts]) => facts.state === 'pending-decision')
-  const notCharged = all.filter(([, facts]) => facts.state === 'not-charged' || facts.state === 'declined')
+  /**
+   * ITEM 8 — DEMURRAGE'S SEARCH. It matches the invoice number, the client and their phone, the
+   * item lines, who is on the work and the state of the clock, and narrows the three tabs at once
+   * while each tab keeps showing its own count of what is left.
+   */
+  const findNeedle = find.trim().toLowerCase()
+  const foundByText = findNeedle
+    ? all.filter(([id]) => {
+        const invoice = invoices.find((item) => item.id === id)
+        if (!invoice) return false
+        const client = clientById.get(invoice.clientId) ?? null
+        return [
+          invoice.number,
+          invoice.clientName,
+          client?.phone ?? '',
+          invoice.lines.map((line) => `${line.serial} ${line.service} ${line.description ?? ''}`).join(' '),
+          invoice.stampOn ? 'paid' : '',
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(findNeedle)
+      })
+    : all
+  const found = foundByText.filter(([id]) => {
+    const invoice = invoices.find((item) => item.id === id)
+    return invoice ? inPeriod(invoice.issuedAt, period) : false
+  })
+  const active = found.filter(([, facts]) => facts.state === 'running' || facts.state === 'grace')
+  const pending = found.filter(([, facts]) => facts.state === 'pending-decision')
+  const notCharged = found.filter(([, facts]) => facts.state === 'not-charged' || facts.state === 'declined')
 
   /** An admin's Accept or Decline on a client: saved on the client, and changeable later. */
   function decideClient(client: Client, status: 'accepted' | 'declined') {
@@ -223,13 +261,17 @@ export function DemurragePanel({ user }: { user: SignedInUser }) {
     }
   }
 
-  const shown = tab === 'active' ? active : tab === 'pending' ? pending : notCharged
-  const empty =
-    tab === 'active'
-      ? 'Nothing is counting demurrage just now.'
-      : tab === 'pending'
-        ? 'No client is waiting for a decision.'
-        : 'Nothing has been taken off demurrage.'
+  /** Nothing is listed until a button is pressed, a month is picked, or something is typed in the search box. */
+  const shown =
+    tab === ''
+      ? findNeedle || period !== 'all'
+        ? found
+        : []
+      : tab === 'active'
+        ? active
+        : tab === 'pending'
+          ? pending
+          : notCharged
 
   return (
     <>
@@ -252,37 +294,48 @@ export function DemurragePanel({ user }: { user: SignedInUser }) {
       ) : null}
 
       <div className="app-card">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[17px] font-semibold text-ink">Demurrage</h2>
-        <span className="tag">Per invoice, per day</span>
+      {/* The search box, small, above the tabs and the list. */}
+      <div className="[&_input]:h-9! [&_input]:text-[13px]!">
+        <SearchBox
+          value={find}
+          onChange={setFind}
+          placeholder="Search demurrage"
+          count={findNeedle ? found.length : undefined}
+        />
       </div>
-      <div className="mt-3 flex flex-wrap gap-2">
+      <div className="mt-2 flex flex-wrap gap-2">
         <button
           type="button"
-          className="btn-line"
+          className="btn-line admin-small"
           aria-current={tab === 'active' ? 'page' : undefined}
-          onClick={() => setTab('active')}
+          style={tab === 'active' ? { background: '#000', color: '#fff', borderColor: '#000' } : undefined}
+          onClick={() => setTab(tab === 'active' ? '' : 'active')}
         >
-          Active Demurrage ({active.length})
+          Active
         </button>
         {isAdmin ? (
           <button
             type="button"
-            className="btn-line"
+            className="btn-line admin-small"
             aria-current={tab === 'pending' ? 'page' : undefined}
-            onClick={() => setTab('pending')}
+          style={tab === 'pending' ? { background: '#000', color: '#fff', borderColor: '#000' } : undefined}
+            onClick={() => setTab(tab === 'pending' ? '' : 'pending')}
           >
-            Pending Decision ({pending.length})
+            Pending decision
           </button>
         ) : null}
         <button
           type="button"
-          className="btn-line"
+          className="btn-line admin-small"
           aria-current={tab === 'not-charged' ? 'page' : undefined}
-          onClick={() => setTab('not-charged')}
+          style={tab === 'not-charged' ? { background: '#000', color: '#fff', borderColor: '#000' } : undefined}
+          onClick={() => setTab(tab === 'not-charged' ? '' : 'not-charged')}
         >
-          Not Charged ({notCharged.length})
+          Not charged
         </button>
+      </div>
+      <div className="mt-2">
+        <PeriodPicker value={period} onChange={setPeriod} days={invoices.map((invoice) => invoice.issuedAt)} />
       </div>
 
       {error ? <p className="mt-3 text-[12px] text-stamp">{error}</p> : null}
@@ -290,7 +343,6 @@ export function DemurragePanel({ user }: { user: SignedInUser }) {
 
       <div className="mt-3 flex flex-col gap-2">
         {loading ? <p className="text-[12px] text-muted">Loading…</p> : null}
-        {!loading && shown.length === 0 ? <p className="text-[12px] text-muted">{empty}</p> : null}
         {loading ? null : shown.map(([id, facts]) => {
           const invoice = invoices.find((item) => item.id === id)
           if (!invoice) return null
@@ -394,6 +446,7 @@ function DemurrageRow({
   onFeeSave: (kobo: number) => void
   onFeeReset: () => void
 }) {
+  const [open, setOpen] = useState(false)
   const charge = facts.charge === 'charge'
   const name = invoice.clientName || client?.name || 'this client'
   /**
@@ -408,30 +461,35 @@ function DemurrageRow({
 
   return (
     <div className="admin-person">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <p className="text-[13px] font-semibold text-ink">
-            {invoice.number || 'No number yet'} · {name}
-          </p>
-          <p className="text-[11px] text-muted">
-            {STATE_WORDS[facts.state]}
-            {facts.state === 'grace'
-              ? ` · Free until ${dmyDate(facts.lastFreeDay)}. The fee starts on ${dmyDate(facts.firstChargedDay)}.`
-              : facts.days > 0
-                ? ` · Fee counting since ${dmyDate(facts.firstChargedDay)}. ${facts.days} ${facts.days === 1 ? 'day' : 'days'}.`
-                : ` · day ${facts.day}`}
-          </p>
+      <button
+        type="button"
+        className="flex w-full flex-wrap items-start justify-between gap-2 text-left"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <div className="min-w-0">
+          <p className="truncate text-[14px] font-semibold text-ink">{name}</p>
+          <p className="text-[12px] text-muted">{invoice.number || 'No number yet'}</p>
         </div>
         <div className="text-right">
-          {overrideKobo !== null ? (
-            <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted">Fee to collect</p>
-          ) : null}
-          <p className="text-[13px] font-semibold text-ink">{formatNaira(feeToCollect)}</p>
-          {overrideKobo !== null ? (
-            <p className="text-[10px] text-muted">calculated {formatNaira(facts.feeKobo)}</p>
-          ) : null}
+          <p className="text-[14px] font-semibold text-ink">{formatNaira(feeToCollect)}</p>
+          <p className="text-[12px] text-muted">{shortDay(invoice.issuedAt)}</p>
         </div>
-      </div>
+      </button>
+
+      {open ? (
+      <>
+      <p className="mt-2 text-[11px] text-muted">
+        {STATE_WORDS[facts.state]}
+        {facts.state === 'grace'
+          ? ` · Free until ${dmyDate(facts.lastFreeDay)}. The fee starts on ${dmyDate(facts.firstChargedDay)}.`
+          : facts.days > 0
+            ? ` · Fee counting since ${dmyDate(facts.firstChargedDay)}. ${facts.days} ${facts.days === 1 ? 'day' : 'days'}.`
+            : ` · day ${facts.day}`}
+      </p>
+      {overrideKobo !== null ? (
+        <p className="text-[11px] text-muted">Fee to collect {formatNaira(feeToCollect)} · calculated {formatNaira(facts.feeKobo)}</p>
+      ) : null}
 
       <p className="mt-1 text-[11px] leading-4 text-muted">
         {formatNaira(facts.terms.dailyRateKobo)} a day, with {facts.terms.graceDays} grace{' '}
@@ -571,6 +629,8 @@ function DemurrageRow({
             </div>
           )}
         </div>
+      ) : null}
+      </>
       ) : null}
     </div>
   )

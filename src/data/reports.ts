@@ -71,6 +71,10 @@ export interface ReportLine {
   category: string
   service: string
   amountKobo: number
+  /** This line's own service level; a line that recorded none takes its invoice's level. */
+  level: ServiceLevel
+  /** The Express days this line recorded, or 0. */
+  expressDays: number
 }
 
 /** One invoice from Firestore, cut down to the fields a report counts. */
@@ -217,6 +221,7 @@ export function monthsEndingAt(month: string, many: number): string[] {
 /* ------------------------------------------------------------------ parsing what Firestore holds */
 
 function invoiceFrom(id: string, data: Record<string, unknown>): ReportInvoice {
+  const invoiceLevel = levelOf(data.speed ?? data.serviceLevel)
   const lines: ReportLine[] = Array.isArray(data.lines)
     ? data.lines.map((row) => {
         const line = (row ?? {}) as Record<string, unknown>
@@ -224,9 +229,15 @@ function invoiceFrom(id: string, data: Record<string, unknown>): ReportInvoice {
           category: text(line.category, 80),
           service: text(line.service, 80),
           amountKobo: count(line.amountKobo),
+          level: line.speed === 'express' || line.speed === 'standard' ? levelOf(line.speed) : invoiceLevel,
+          expressDays: count(line.expressDays),
         }
       })
     : []
+  // An invoice with one Express line is an Express invoice; its days are the mean of its Express lines'.
+  const lineDays = lines.filter((line) => line.level === 'express' && line.expressDays > 0)
+  const meanLineDays =
+    lineDays.length === 0 ? 0 : Math.round(lineDays.reduce((sum, line) => sum + line.expressDays, 0) / lineDays.length)
   const payments: ReportPayment[] = Array.isArray(data.payments)
     ? data.payments.map((row) => {
         const payment = (row ?? {}) as Record<string, unknown>
@@ -257,8 +268,8 @@ function invoiceFrom(id: string, data: Record<string, unknown>): ReportInvoice {
     paidKobo: count(data.paidKobo),
     balanceKobo: count(data.balanceKobo),
     demurrageKobo: count(data.demurrageKobo),
-    level: levelOf(data.speed ?? data.serviceLevel),
-    expressDays: count(data.expressDays),
+    level: invoiceLevel === 'express' || lines.some((line) => line.level === 'express') ? 'express' : 'standard',
+    expressDays: count(data.expressDays) || meanLineDays,
     expressFeeKobo: count(data.expressAmountKobo),
     lines,
     payments,
@@ -356,9 +367,16 @@ export interface ReportFilters {
   staff: string
   /** One payment method; empty means every method. */
   method: '' | PaymentMethod
+  /**
+   * ITEM 8 — the words typed in the Reports search box. It is not a date or staff filter: it keeps
+   * only the invoices whose number or client contains the words, everywhere a report lists invoices
+   * or payments, so the figures and the tables under them always describe the same rows. It is left
+   * out of filtersActive so that Clear filters still means "the dates and the pickers".
+   */
+  text?: string
 }
 
-export const NO_FILTERS: ReportFilters = { from: '', to: '', staff: '', method: '' }
+export const NO_FILTERS: ReportFilters = { from: '', to: '', staff: '', method: '', text: '' }
 
 export function filtersActive(filters: ReportFilters): boolean {
   return filters.from !== '' || filters.to !== '' || filters.staff !== '' || filters.method !== ''
@@ -375,7 +393,9 @@ export function inRange(day: string, filters: ReportFilters): boolean {
 
 /** The invoices the filters keep: by the day it was raised, the person and the method. */
 export function invoicesMatching(invoices: ReportInvoice[], filters: ReportFilters): ReportInvoice[] {
+  const words = (filters.text ?? '').trim().toLowerCase()
   return invoices.filter((invoice) => {
+    if (words && !`${invoice.number} ${invoice.clientName}`.toLowerCase().includes(words)) return false
     if (filters.staff && invoice.createdBy !== filters.staff) return false
     if (filters.method && !invoice.payments.some((payment) => payment.method === filters.method)) return false
     return inRange(invoice.day, filters)
@@ -388,7 +408,9 @@ export function paymentsMatching(
   filters: ReportFilters,
 ): { payment: ReportPayment; invoice: ReportInvoice }[] {
   const rows: { payment: ReportPayment; invoice: ReportInvoice }[] = []
+  const words = (filters.text ?? '').trim().toLowerCase()
   for (const invoice of invoices) {
+    if (words && !`${invoice.number} ${invoice.clientName}`.toLowerCase().includes(words)) continue
     if (filters.staff && invoice.createdBy !== filters.staff) continue
     for (const payment of invoice.payments) {
       if (filters.method && payment.method !== filters.method) continue
@@ -467,6 +489,78 @@ export function executiveReport(data: ReportsData, filters: ReportFilters, now =
     })),
     savingsKobo: Math.round(thisMonthKobo * 0.2),
   }
+}
+
+/* ---------------------- THIS TASK, ITEM 8: Standard and Express, this month against last month */
+
+/**
+ * THIS TASK, ITEM 8 — the "Standard and Express" card on the Executive Overview.
+ *
+ * It reads the same invoices as the cards beside it, through invoicesMatching(), so the sub account,
+ * the date range, the staff member and the payment method narrow it exactly as they narrow the rest.
+ * It compares this month with last month the same way the month card does: the month is the month of
+ * the invoice's issued date, in the business's own clock.
+ *
+ * Every invoice is an order, paid or not. Its amount is its own total, which already holds any
+ * Express fee and is already net of any discount. An invoice that recorded no level counts as
+ * Standard. Each level's share is its amount as a per cent of both levels added together in that
+ * same month, and the month's Express fees are counted once, beside them.
+ *
+ * The Service levels tab is untouched: it is still built by serviceLevelsReport().
+ */
+export interface LevelCardSide {
+  orders: number
+  kobo: number
+  expressFeeKobo: number
+  /** This level's amount as a whole per cent of both levels in the same month; null when none. */
+  sharePercent: number | null
+}
+
+export interface LevelCardMonth {
+  month: string
+  label: string
+  standard: LevelCardSide
+  express: LevelCardSide
+  orders: number
+  kobo: number
+  expressFeeKobo: number
+}
+
+export interface StandardExpressCard {
+  thisMonth: LevelCardMonth
+  lastMonth: LevelCardMonth
+}
+
+function levelCardSide(level: ServiceLevel, invoices: ReportInvoice[], generatedKobo: number): LevelCardSide {
+  const ofLevel = invoices.filter((invoice) => invoice.level === level)
+  const kobo = ofLevel.reduce((sum, invoice) => sum + invoice.totalKobo, 0)
+  return {
+    orders: ofLevel.length,
+    kobo,
+    expressFeeKobo: ofLevel.reduce((sum, invoice) => sum + Math.max(0, invoice.expressFeeKobo), 0),
+    sharePercent: generatedKobo === 0 ? null : Math.round((kobo / generatedKobo) * 100),
+  }
+}
+
+export function standardExpressCard(data: ReportsData, filters: ReportFilters, now = new Date()): StandardExpressCard {
+  const matched = invoicesMatching(data.invoices, filters)
+
+  const monthCard = (month: string): LevelCardMonth => {
+    const ofMonth = matched.filter((invoice) => invoice.month === month)
+    const generatedKobo = ofMonth.reduce((sum, invoice) => sum + invoice.totalKobo, 0)
+    return {
+      month,
+      label: monthLabel(month),
+      standard: levelCardSide('standard', ofMonth, generatedKobo),
+      express: levelCardSide('express', ofMonth, generatedKobo),
+      orders: ofMonth.length,
+      kobo: generatedKobo,
+      expressFeeKobo: ofMonth.reduce((sum, invoice) => sum + Math.max(0, invoice.expressFeeKobo), 0),
+    }
+  }
+
+  const thisMonth = monthOf(now.toISOString())
+  return { thisMonth: monthCard(thisMonth), lastMonth: monthCard(shiftMonth(thisMonth, -1)) }
 }
 
 export interface MoneyFigure {
@@ -619,6 +713,8 @@ export function expressReport(data: ReportsData, filters: ReportFilters): Expres
   for (const invoice of matched) {
     if (invoice.level !== 'express') continue
     for (const line of invoice.lines) {
+      // Only the Express lines count as Express revenue, so a Standard line on a mixed invoice is not.
+      if (line.level !== 'express') continue
       const key = line.category || line.service || 'Uncategorised'
       const found = categories.get(key) ?? { kobo: 0, invoices: new Set<string>() }
       found.kobo += line.amountKobo
@@ -928,6 +1024,23 @@ function moneyRows(rows: MoneyFigure[]): ReportRow[] {
 export function sectionsFor(dashboard: Dashboard, data: ReportsData, filters: ReportFilters, now = new Date()): ReportSection[] {
   if (dashboard === 'executive') {
     const report = executiveReport(data, filters, now)
+    /* THIS TASK, ITEM 8 — the Standard and Express card, counted from the same invoices with the
+       same filters and the same month comparison as the cards beside it. */
+    const levels = standardExpressCard(data, filters, now)
+    const levelRow = (month: LevelCardMonth, side: ServiceLevel): ReportRow => {
+      const figure = side === 'express' ? month.express : month.standard
+      return {
+        cells: [
+          month.label,
+          side === 'express' ? 'Express' : 'Standard',
+          String(figure.orders),
+          formatNaira(figure.kobo),
+          figure.sharePercent === null ? '—' : `${figure.sharePercent}%`,
+          side === 'express' ? formatNaira(month.expressFeeKobo) : '',
+        ],
+        kobo: figure.kobo,
+      }
+    }
     return [
       {
         id: 'months',
@@ -945,6 +1058,20 @@ export function sectionsFor(dashboard: Dashboard, data: ReportsData, filters: Re
           { cells: [report.lastMonthName, formatNaira(report.lastMonthKobo), ''], kobo: report.lastMonthKobo },
         ],
         note: 'Revenue is money received in that month, not money invoiced.',
+      },
+      /* THIS TASK, ITEM 8 — the card the person asked for, beside the month comparison. */
+      {
+        id: 'standard-express',
+        heading: 'Standard and Express',
+        columns: ['Month', 'Level', 'Orders', 'Amount', 'Share of month', 'Express fees'],
+        rows: [
+          levelRow(levels.thisMonth, 'standard'),
+          levelRow(levels.thisMonth, 'express'),
+          levelRow(levels.lastMonth, 'standard'),
+          levelRow(levels.lastMonth, 'express'),
+        ],
+        note:
+          'Every invoice is an order, paid or not, and its amount is its own total, which already holds any Express fee. An invoice that records no level counts as Standard. Each share is that level\'s amount as a per cent of both levels in the same month, and the Express fees are that month\'s own, counted once. The month is the issued date\'s month.',
       },
       {
         id: 'position',

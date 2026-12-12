@@ -512,6 +512,41 @@ export async function loadClients(orgId = 'local'): Promise<ClientsRead> {
   }
 }
 
+/**
+ * ITEM 18 — THE CLIENTS COLLECTION, LIVE.
+ *
+ * The same rule as loadClients (this business, and this office only for a staff login), kept open, so a
+ * client another device adds appears in the Clients list without a refresh. Each change is written
+ * into the same on-device mirror loadClients keeps, so the two can never disagree. Returns the stop
+ * function; a refusal goes to onError.
+ */
+export async function watchClients(
+  orgId: string,
+  onChange: (clients: Client[]) => void,
+  onError?: (cause: unknown) => void,
+): Promise<() => void> {
+  const db = await firestoreDb()
+  if (!db) return () => undefined
+  const { collection, onSnapshot, query, where } = await import('firebase/firestore')
+  const filters = [where('orgId', '==', orgId === 'local' ? '' : orgId)]
+  const mine = officeScopeForQuery()
+  if (mine) filters.push(where('officeId', '==', mine))
+  return onSnapshot(
+    query(collection(db, CLIENTS_COLLECTION), ...filters),
+    (snapshot) => {
+      const byId = new Map(readStore().map((client) => [client.id, client]))
+      snapshot.forEach((entry) => {
+        const data = entry.data() as Record<string, unknown>
+        const candidate = { ...data, id: typeof data.id === 'string' ? data.id : entry.id } as Client
+        if (isClient(candidate)) byId.set(candidate.id, withDetails(candidate))
+      })
+      writeStore([...byId.values()])
+      onChange(listClients(orgId))
+    },
+    (cause) => onError?.(cause),
+  )
+}
+
 /** What the Rebuild clients button answers: how many were added, and where from. */
 export interface RebuildResult {
   added: number

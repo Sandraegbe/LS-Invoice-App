@@ -64,6 +64,12 @@ const DRAWN_AS: Record<string, ReportView> = {
 /** However keen an admin is, one dashboard holds no more than this many widgets. */
 const MOST_WIDGETS = 24
 
+/**
+ * THIS TASK, ITEM 8 — the blocks added to the screen after dashboards were first arranged. A saved
+ * arrangement says nothing about them, so they are slipped in at the end rather than lost.
+ */
+const ADDED_LATER: string[] = ['standard-express']
+
 /** A widget's one-line identity, also the value of the "add" dropdown. */
 export function widgetKey(widget: ReportWidget): string {
   return `${widget.dashboard}:${widget.section}`
@@ -130,6 +136,17 @@ export function sanitiseLayout(raw: unknown, available: Available, fallback: Rep
       seen.add(key)
       widgets.push(widget)
       if (widgets.length >= MOST_WIDGETS) break
+    }
+    // THIS TASK, ITEM 8 — a block that was added to the screen after somebody had already arranged
+    // their dashboards has to be seen, or the card simply never appears for them. Only blocks named
+    // here are slipped in, after the ones already arranged; anything a person removed on purpose
+    // stays removed.
+    for (const section of available[dashboard] ?? []) {
+      if (widgets.length >= MOST_WIDGETS) break
+      if (!ADDED_LATER.includes(section)) continue
+      if (seen.has(`${dashboard}:${section}`)) continue
+      widgets.push({ dashboard, section, view: DRAWN_AS[section] ?? 'table', size: 'full' })
+      seen.add(`${dashboard}:${section}`)
     }
     layout[dashboard] = widgets
   }

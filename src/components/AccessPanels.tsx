@@ -19,8 +19,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { InviteLinkBox } from './InviteLinkBox'
 import { activeOffices, useOfficesVersion } from '../data/offices'
-import { listAccessRequests, removeAccessRequest, type AccessRequest } from '../data/accessRequests'
+import { listAccessRequests, removeAccessRequest, watchAccessRequests, type AccessRequest } from '../data/accessRequests'
 import {
+  hideInvite,
   listInvitesInDb,
   sendInvite,
   updateInviteInDb,
@@ -88,6 +89,8 @@ export function WaitingForAccess({ user }: { user: AccessPanelUser }) {
   const offices = useMemo(() => activeOffices(), [officeVersion])
   const [rows, setRows] = useState<AccessRequest[]>([])
   const [loading, setLoading] = useState(true)
+  /** ITEM 17: a press on "Check again" has its own word, so the list is never blanked while it reads. */
+  const [checking, setChecking] = useState(false)
   const [error, setError] = useState('')
   const [said, setSaid] = useState('')
   const [busy, setBusy] = useState('')
@@ -99,20 +102,56 @@ export function WaitingForAccess({ user }: { user: AccessPanelUser }) {
   const [granted, setGranted] = useState<{ email: string; as: string } | null>(null)
 
   const load = useCallback(async () => {
+    setChecking(true)
     try {
       const found = await listAccessRequests()
       setRows(found)
       setError('')
     } catch (cause) {
-      setError(`The waiting list could not be read (${writeReason(cause)}).`)
+      // ITEM 17: the reason the person needs is the one the database said, in its own words, not a
+      // friendly rewrite that hides it. writeReason keeps the code and the message.
+      setError(`The waiting list could not be read: ${writeReason(cause)}`)
     } finally {
       setLoading(false)
+      setChecking(false)
     }
   }, [])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  /*
+   * ITEM 18 — the waiting list is live. A request that arrives while the admin is on this screen adds
+   * itself without a press; "Check again" stays for anyone who likes a button.
+   */
+  useEffect(() => {
+    let live = true
+    let stop: (() => void) | null = null
+    void (async () => {
+      try {
+        const off = await watchAccessRequests(
+          (found) => {
+            if (!live) return
+            setRows(found)
+            setError('')
+            setLoading(false)
+          },
+          (cause) => {
+            if (live) setError(`The waiting list could not be read: ${writeReason(cause)}`)
+          },
+        )
+        if (live) stop = off
+        else off()
+      } catch {
+        /* no listener: the rows load() read stay as they are */
+      }
+    })()
+    return () => {
+      live = false
+      stop?.()
+    }
+  }, [])
 
   const startForm = (email: string) => {
     setError('')
@@ -284,8 +323,13 @@ export function WaitingForAccess({ user }: { user: AccessPanelUser }) {
         ))}
       </div>
 
-      <button type="button" className="btn-line admin-small mt-2" onClick={() => void load()}>
-        Check again
+      <button
+        type="button"
+        className="btn-line admin-small mt-2"
+        onClick={() => void load()}
+        disabled={checking}
+      >
+        {checking ? 'Checking…' : 'Check again'}
       </button>
     </section>
   )
@@ -340,6 +384,30 @@ export function InviteSomeone({ user }: { user: AccessPanelUser }) {
       await load()
     } catch (cause) {
       setError(`Not invited: ${writeReason(cause)}.`)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  /**
+   * STEP 0, ITEM 6 — HIDE ON EVERY INVITE ROW.
+   *
+   * Asks first, then adds only `clearedAt` and `clearedBy` on invites/{email}. Nothing is deleted,
+   * the person's account and access are untouched, and a new invite or Re-enable clears the pair
+   * again, which is what brings the row back.
+   */
+  async function hide(target: StaffInvite) {
+    if (busy) return
+    if (!window.confirm('Hide this email from the invites list?')) return
+    setBusy(target.email)
+    setError('')
+    setSaid('')
+    try {
+      await hideInvite(target.email, user.email)
+      setSaid(`${target.email} is hidden from this list. Their access is unchanged, and a new invite brings them back.`)
+      await load()
+    } catch (cause) {
+      setError(`Not hidden: ${writeReason(cause)}.`)
     } finally {
       setBusy('')
     }
@@ -437,11 +505,11 @@ export function InviteSomeone({ user }: { user: AccessPanelUser }) {
         <p className="text-[13px] font-semibold text-ink">Invites sent</p>
         {inviteError ? <p className="form-error mt-2">{inviteError}</p> : null}
         {loading ? <p className="mt-2 text-[13px] text-muted">Reading the invites…</p> : null}
-        {!loading && invites.length === 0 ? (
+        {!loading && invites.filter((invite) => !invite.clearedAt).length === 0 ? (
           <p className="mt-2 text-[13px] leading-5 text-muted">Nobody has been invited yet.</p>
         ) : null}
         <ul className="mt-2 flex flex-col gap-2">
-          {invites.map((invite) => (
+          {invites.filter((invite) => !invite.clearedAt).map((invite) => (
             <li key={invite.email} className="rounded-md border border-line p-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="min-w-0 text-[13px]">
@@ -478,6 +546,15 @@ export function InviteSomeone({ user }: { user: AccessPanelUser }) {
                     onClick={() => setShareFor(shareFor === invite.email ? '' : invite.email)}
                   >
                     {shareFor === invite.email ? 'Hide link' : 'Share again'}
+                  </button>
+                  {/* STEP 0, ITEM 6: Hide is the last button on every invite row. */}
+                  <button
+                    type="button"
+                    className="btn-line admin-small"
+                    disabled={busy === invite.email}
+                    onClick={() => void hide(invite)}
+                  >
+                    {busy === invite.email ? 'Saving…' : 'Hide'}
                   </button>
                 </span>
               </div>

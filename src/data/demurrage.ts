@@ -27,6 +27,12 @@
 import type { Client } from './clients'
 import type { Invoice } from './invoices'
 
+/** Treat Unpaid is on while a request stands (notified or permitted) and money is still owed. */
+function treatActive(invoice: Invoice): boolean {
+  const treat = invoice.treatUnpaid
+  return Boolean(treat) && (treat!.status === 'notified' || treat!.status === 'permitted') && invoice.balanceKobo > 0
+}
+
 /** The fee's two numbers, as Settings holds them and as each invoice keeps its own copy. */
 export interface DemurrageTerms {
   /** Whole days with no fee after the day of creation: 3 means three free days after it. */
@@ -139,6 +145,8 @@ function rounded(value: unknown, fallback: number): number {
 
 /** The invoice's own date created: the date on its face, or when it was saved. */
 export function demurrageStart(invoice: Invoice): string {
+  // Treat Unpaid moved to demurrage: the clock starts the day the office moved it.
+  if (invoice.treatUnpaid?.moved === true && invoice.treatUnpaid.movedAt) return invoice.treatUnpaid.movedAt
   return invoice.issuedAt || invoice.createdAt || ''
 }
 
@@ -273,6 +281,18 @@ export function demurrageFacts(
   // A declined client is not under demurrage at all, so nothing counts and nothing is owed.
   if (standing === 'declined') {
     return { ...resting, state: 'declined', days: 0, feeKobo: 0, graceLeft: 0, stoppedAt: '' }
+  }
+  // Treat Unpaid: no demurrage on the unpaid items until the office moves them to demurrage.
+  if (treatActive(invoice) && invoice.treatUnpaid?.moved !== true) {
+    return {
+      ...resting,
+      state: 'not-charged',
+      days: 0,
+      feeKobo: 0,
+      graceLeft: 0,
+      stoppedAt: '',
+      note: 'Treat Unpaid: not charged until it is moved to demurrage.',
+    }
   }
   // Rule 4: Don't charge clears the fee counted so far and keeps the reason.
   if (charge === 'dont-charge') {

@@ -151,3 +151,69 @@ export async function shrinkSignature(file: File): Promise<PictureResult> {
     `That picture is still over 100 KB when it is ${last.width} px wide. Save it smaller, or draw the signature on the pad.`,
   )
 }
+
+/*
+ * THIS TASK, ITEM 19 — A PHOTO ON ITS WAY TO THE OFFICE'S WAITING LIST.
+ *
+ * A waiting file is now a record in Firestore rather than a blob in the browser, and one Firestore
+ * document holds about 1 MB. So every picture is brought under `MAX_WAITING_BYTES` (700 KB) before it
+ * is stored: first by scaling it down, and if that is not enough, by turning it into a JPEG at a
+ * falling quality. A 4 MB phone photo comes back as a shareable photo of a few hundred kilobytes —
+ * smaller on screen, still sharp enough to read a serial number off.
+ */
+export const MAX_WAITING_BYTES = 700 * 1024
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve) => {
+    const reader = new FileReader()
+    reader.onerror = () => resolve('')
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.readAsDataURL(blob)
+  })
+}
+
+export async function dataUrlToBlob(dataUrl: string): Promise<Blob | null> {
+  try {
+    const response = await fetch(dataUrl)
+    return await response.blob()
+  } catch {
+    return null
+  }
+}
+
+/** Draw a picture smaller until it fits the ceiling. Returns the same blob when it already fits. */
+export async function compressPicture(blob: Blob, maxBytes = MAX_WAITING_BYTES): Promise<Blob> {
+  if (blob.size <= maxBytes) return blob
+  if (!blob.type.startsWith('image/') || blob.type === 'image/svg+xml') return blob
+
+  const dataUrl = await blobToDataUrl(blob)
+  if (!dataUrl) return blob
+  const loaded = await loadImage(dataUrl)
+  if ('error' in loaded) return blob
+
+  const base = fittedSize(loaded.width, loaded.height, 1600)
+  for (const scale of [1, 0.75, 0.55, 0.4]) {
+    const width = Math.max(1, Math.round(base.width * scale))
+    const height = Math.max(1, Math.round(base.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) return blob
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'high'
+    // A JPEG has no transparency, so a transparent PNG is laid on white rather than on black.
+    context.fillStyle = '#ffffff'
+    context.fillRect(0, 0, width, height)
+    context.drawImage(loaded.image, 0, 0, width, height)
+    for (const quality of [0.82, 0.7, 0.58, 0.45]) {
+      const fitted = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((out) => resolve(out), 'image/jpeg', quality)
+      })
+      if (fitted && fitted.size <= maxBytes) return fitted
+    }
+  }
+  /* Nothing fitted: the original is still better than nothing, and the job says why below. */
+  return blob
+}
+

@@ -19,7 +19,7 @@
  *     typed into a box — is kept on this device and given back when the person returns.
  */
 
-import type { Invoice, InvoiceLine } from './invoices'
+import { byRaisedNewestFirst, treatActive, type Invoice, type InvoiceLine } from './invoices'
 import { firestoreDb } from '../lib/firebase'
 import { ALL_OFFICES, UNASSIGNED, myOfficeId, selectedOffice } from './offices'
 import { pickupStatusOf } from './pickup'
@@ -37,12 +37,16 @@ export function hasConfirmedPayment(invoice: Invoice): boolean {
  */
 export function qualifies(invoice: Invoice): boolean {
   if (invoice.balanceKobo <= 0) return true
+  // Treat Unpaid: the office asked for the items to be worked on before payment.
+  if (treatActive(invoice)) return true
+  // A declined request goes back to unpaid, but an item a staff member is already on stays.
+  if (invoice.treatUnpaid?.status === 'declined' && invoice.lines.some((line) => assigneesOf(line).length > 0)) return true
   return hasConfirmedPayment(invoice) && invoice.notPaidAgreed === true
 }
 
 /** The lines of an invoice that are paid — a line ticked "Not paid" is never one of them. */
 export function paidLines(invoice: Invoice): InvoiceLine[] {
-  return invoice.lines.filter((line) => !line.notPaid)
+  return invoice.lines.filter((line) => !line.notPaid || treatActive(invoice))
 }
 
 /**
@@ -54,7 +58,7 @@ export function paidLines(invoice: Invoice): InvoiceLine[] {
  */
 export function waitingLines(invoice: Invoice): InvoiceLine[] {
   return invoice.lines.filter(
-    (line) => !line.notPaid && line.workApproved === true && pickupStatusOf(line) !== 'collected',
+    (line) => (!line.notPaid || treatActive(invoice)) && line.workApproved === true && pickupStatusOf(line) !== 'collected',
   )
 }
 
@@ -79,10 +83,12 @@ export function assignedRows(invoices: Invoice[]): WorkRow[] {
         .map((line) => ({ invoice, line })),
     )
     .sort((left, right) => {
-      const byClient = left.invoice.clientName.localeCompare(right.invoice.clientName)
-      if (byClient !== 0) return byClient
-      const byNumber = left.invoice.number.localeCompare(right.invoice.number)
-      if (byNumber !== 0) return byNumber
+      // ITEM 7: newest first here too. This list used to sort by client name — which looked tidy but
+      // put a whole client's older work above a newer invoice and is why the top of Assigned never
+      // matched the top of All invoices. Now it is the invoice's own day, then when it was raised,
+      // with the line's serial only breaking a tie inside one invoice.
+      const byDate = byRaisedNewestFirst(left.invoice, right.invoice)
+      if (byDate !== 0) return byDate
       return left.line.serial.localeCompare(right.line.serial)
     })
 }
@@ -374,24 +380,23 @@ export function writePlace(section: PlaceSection, patch: Partial<Place>): Place 
 }
 
 /**
- * An unfinished signature drawing. Kept for the visit rather than for ever: a drawn pad is a
- * picture, and the person only expects it back after a refresh or a step to another screen.
+ * An unfinished signature drawing.
+ *
+ * ITEM 19 — memory only. This used to be sessionStorage, which is browser storage, and the person's
+ * rule is that no record, draft or signature is ever kept there. The drawing now lives in this
+ * module's map for as long as the tab is open, and is gone when the tab closes. The saved signature
+ * is on the collection itself, in Firestore, as it always was.
  */
+const signCache = new Map<string, string>()
+
 export function readSign(section: string): string {
-  try {
-    return window.sessionStorage.getItem(`${SIGN_PREFIX}${section}`) ?? ''
-  } catch {
-    return ''
-  }
+  return signCache.get(`${SIGN_PREFIX}${section}`) ?? ''
 }
 
 export function writeSign(section: string, image: string): void {
-  try {
-    if (image) window.sessionStorage.setItem(`${SIGN_PREFIX}${section}`, image)
-    else window.sessionStorage.removeItem(`${SIGN_PREFIX}${section}`)
-  } catch {
-    /* storage blocked: the drawing lives in the open screen only */
-  }
+  const key = `${SIGN_PREFIX}${section}`
+  if (image) signCache.set(key, image)
+  else signCache.delete(key)
 }
 
 /* ---------------------------------------------- starting a collection from an invoice's footer */

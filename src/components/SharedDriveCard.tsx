@@ -24,26 +24,26 @@
  * holds the office's id, the connected email, the root folder's id and when it was connected.
  */
 
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { listOffices } from '../data/offices'
 import {
   SUB_FOLDER_KEYS,
   SUB_FOLDER_NAMES,
   connectDriveForOffice,
   connectMissingOfficeFolders,
-  connectSharedDrive,
   disconnectSharedDrive,
-  ensureSubFolders,
   loadSubFolders,
-  saveSharedConnection,
+  reconcileOfficeDrive,
   subscribeSharedConnection,
   type SharedConnection,
 } from '../data/driveShared'
-import { syncNowForOffice } from '../data/sync'
+import { ensureQueuedForOffice, syncNowForOffice } from '../data/sync'
 
 interface SharedDriveCardProps {
   /** The business this Drive belongs to. */
   orgId: string
+  /** ITEM 10: the heading. A card listed under its own office carries that office's name. */
+  title?: string
   /** Inside one office: that office's folders and counts, and its own Sync now. */
   inside?: boolean
   /** The office whose connection, folders and records this card is about, when inside one. */
@@ -69,6 +69,7 @@ function shortDate(value: string): string {
 
 export function SharedDriveCard({
   orgId,
+  title = 'Google Drive',
   inside = false,
   officeId = '',
   canManage = false,
@@ -134,6 +135,47 @@ export function SharedDriveCard({
     }
   }, [officeId, version])
 
+  /*
+   * ITEM 12 — the record and the Worker agree, for this office and no other.
+   *
+   * Once this office's record has been read, the card asks the Worker about that one office and, if
+   * the two disagree, corrects this office's own document (or removes it when the Worker holds no key
+   * for it any more). A Worker that is down, or an odd answer, is ignored on purpose: the card must
+   * still draw.
+   */
+  const reconciled = useRef('')
+  useEffect(() => {
+    if (!inside || !officeId || !canManage || !checked) return
+    if (reconciled.current === officeId) return
+    reconciled.current = officeId
+    void (async () => {
+      try {
+        const done = await reconcileOfficeDrive(officeId, orgId, canManage)
+        if (done === 'cleared' || done === 'written') setVersion((count) => count + 1)
+      } catch {
+        /* the key keeper did not answer; the record stays as it is and nothing is lost */
+      }
+    })()
+  }, [inside, officeId, canManage, checked, orgId])
+
+  /*
+   * ITEM 13 — this office's own records are put into its own waiting list, once, when the card first
+   * sees that office. Nothing is uploaded and no other office is touched; see ensureQueuedForOffice.
+   */
+  const backfilled = useRef('')
+  useEffect(() => {
+    if (!inside || !officeId || !checked) return
+    if (backfilled.current === officeId) return
+    backfilled.current = officeId
+    void (async () => {
+      try {
+        if (await ensureQueuedForOffice(officeId)) setVersion((count) => count + 1)
+      } catch {
+        /* a queue that will not take the backfill is not worth breaking a card over */
+      }
+    })()
+  }, [inside, officeId, checked])
+
   /** The office this card is about, when it is about one: its own connection, never a fallback. */
   const own = officeId ? connections[officeId] ?? null : null
   /** In "All offices": how many offices are connected, and whose address to name. */
@@ -172,20 +214,23 @@ export function SharedDriveCard({
         setVersion((count) => count + 1)
         return
       }
-      // "All offices": the account is connected once, then each office keeps its own record of it.
-      const next = await connectSharedDrive(orgId)
-      for (const office of listOffices(orgId)) {
-        if (!office.active) continue
-        try {
-          // Saving an office's folder set also writes that office's own connection record.
-          await ensureSubFolders({ id: office.id, orgId, name: office.name, prefix: office.prefix })
-          await saveSharedConnection(next, office.id)
-        } catch {
-          /* that one is connected when it is next saved, or when Connect is pressed inside it */
-        }
-      }
+      /*
+       * ITEM 11 AND 12 — THERE IS NO BUSINESS-WIDE CONNECT ANY MORE, AND NO LOOP OVER EVERY OFFICE.
+       *
+       * Until this turn the "All offices" card connected the account once and then walked over every
+       * office, writing each one's record as connected:
+       *
+       *     const next = await connectSharedDrive(orgId)
+       *     for (const office of listOffices(orgId)) { … await saveSharedConnection(next, office.id) }
+       *
+       * That loop is why pressing Connect for Lagos also changed PH, and why offices read
+       * "Connected" while the Worker held no key for them: the record had been written from a
+       * neighbour's connection, not from anyone's Google answer. It is gone. Connect now exists only
+       * inside an office, below, and it touches that office's own record and nothing else. The admin
+       * who has not switched into an office has no Connect at all.
+       */
       setMessage(
-        `Connected as ${next.email}. “LS Invoice Files” is that account’s own folder; every office now has its own folder and its own record of this account.`,
+        'Choose a sub account and press Connect on its own row. Each office has its own Google account, so there is nothing to connect for the business as a whole.',
       )
       setVersion((count) => count + 1)
     } catch (cause) {
@@ -263,20 +308,16 @@ export function SharedDriveCard({
       ? `Connected as ${connection.email} · this office’s own Drive${
           connection.connectedAt ? ` · connected ${shortDate(connection.connectedAt)}` : ''
         }`
-      : `Connected as ${connection.email} · ${
-          connectedIds.length === officeIds.length
-            ? `every office is connected to it`
-            : `${connectedIds.length} of ${officeIds.length} offices are connected to it`
-        }`
-    : inside
-      ? 'Not connected yet. Until someone connects it, this office’s records and files wait in its own list — nothing is lost and nothing is marked Failed.'
-      : 'Not connected yet. Each office says Not connected until it is connected; until then its records and files wait in its own list.'
+      : // ITEM 10/11: an office-only card. There is no business-wide connection to describe any
+        // more, so this says the same sentence an office's own user reads.
+        `Connected as ${connection.email} · this office’s own Drive`
+    : 'Not connected yet. Until someone connects it, this office’s records and files wait in its own list — nothing is lost and nothing is marked Failed.'
 
   return (
     <section className="app-card">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="text-[15px] font-semibold">Google Drive</h3>
+          <h3 className="text-[15px] font-semibold">{title}</h3>
           <p className="mt-1 text-[13px] text-ink-soft/70">{line}</p>
         </div>
         {/* PHASE 63, item 5: one line on a phone. The heading wraps; this chip never does. */}

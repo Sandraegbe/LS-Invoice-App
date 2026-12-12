@@ -360,6 +360,34 @@ export async function listInvitesInDb(orgId: string): Promise<StaffInvite[]> {
 }
 
 /**
+ * ITEM 18 — EVERY INVITE OF THIS BUSINESS, LIVE.
+ *
+ * The same rows listInvitesInDb returns, re-sent whenever the invites collection changes, so an invite
+ * claimed on a phone disappears from "Waiting to sign in" on the PC without a refresh. Returns the stop
+ * function; a refusal goes to onError.
+ */
+export async function watchInvitesInDb(
+  orgId: string,
+  onChange: (invites: StaffInvite[]) => void,
+  onError?: (cause: unknown) => void,
+): Promise<() => void> {
+  const db = await firestoreDb()
+  if (!db) return () => undefined
+  const { collection, onSnapshot, query, where } = await import('firebase/firestore')
+  return onSnapshot(
+    query(collection(db, INVITES_COLLECTION), where('orgId', '==', orgId)),
+    (snapshot) => {
+      onChange(
+        snapshot.docs
+          .map((entry) => inviteFromDocument(entry.id, entry.data() as Record<string, unknown>))
+          .sort((a, b) => a.email.localeCompare(b.email)),
+      )
+    },
+    (cause) => onError?.(cause),
+  )
+}
+
+/**
  * Change an invite's ticks, switch it off, or close it for good, in the database. `cleared` hides
  * the invite from the list (this task, item 3) and null brings it back; switching a person back on
  * always brings it back, so a hidden email that is re-enabled shows up again.

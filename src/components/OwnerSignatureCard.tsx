@@ -29,6 +29,7 @@ import {
   useInvoicesVersion,
   type OwnerSignature,
 } from '../data/invoices'
+import { readOwnerProfile } from '../data/ownerProfile'
 
 /** What a screen holding this section may ask it to do. */
 export interface OwnerSignatureHandle {
@@ -39,6 +40,15 @@ export interface OwnerSignatureHandle {
    * in the same action). True when a signature was written.
    */
   flush: () => Promise<boolean>
+  /**
+   * ITEM 2 — FOR A NEW INVOICE, WHICH DOES NOT EXIST YET.
+   *
+   * On a new invoice there is nothing to write to until Save creates it, so this card keeps the
+   * drawing and the stamp choice in memory (never in the browser, and never on a document) and hands
+   * them back here. The form then writes them onto the invoice it has just created. Returns null for
+   * a saved invoice, where the card writes on its own as before.
+   */
+  collect: () => { dataUrl?: string; stampOn: boolean } | null
 }
 
 /**
@@ -59,9 +69,15 @@ interface Point {
 }
 
 interface Props {
-  /** The saved invoice being signed. */
+  /** The saved invoice being signed. Empty on a new invoice, which has no document yet. */
   invoiceId: string
   user: SignedInUser
+  /**
+   * ITEM 2 — this is the New invoice screen. Nothing is written to a document here: the drawing and
+   * the stamp choice wait in memory and go onto the invoice the moment Save creates it, in the same
+   * action, so an invoice can be signed and stamped as it is raised.
+   */
+  draft?: boolean
 }
 
 /** When the signature was saved, said the way the rest of the app says dates and times. */
@@ -82,7 +98,7 @@ function whenSigned(iso: string): string {
 }
 
 export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(function OwnerSignatureCard(
-  { invoiceId, user },
+  { invoiceId, user, draft = false },
   ref,
 ) {
   /**
@@ -91,10 +107,31 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
    * the invoice no longer has, nor miss one that was saved on another device.
    */
   useInvoicesVersion()
-  const invoiced = findInvoice(invoiceId)
-  const signed: OwnerSignature | null = invoiced?.ownerSignature ?? null
+  const invoiced = invoiceId ? findInvoice(invoiceId) : undefined
+  const savedSignature: OwnerSignature | null = invoiced?.ownerSignature ?? null
+  /** ITEM 2: on a new invoice the drawing waits here, in memory, until Save creates the document. */
+  const [waiting, setWaiting] = useState<{ dataUrl: string } | null>(null)
+  const [draftStamp, setDraftStamp] = useState(false)
+  const signed: OwnerSignature | null = draft
+    ? waiting
+      ? { dataUrl: waiting.dataUrl, name: user.name, email: user.email, signedAt: '' }
+      : null
+    : savedSignature
   /** The pad is open: either nothing is signed yet, or Sign again was pressed. */
   const [drawing, setDrawing] = useState(false)
+  /** The person chose to draw a new signature instead of using the one saved in the organization profile. */
+  const [ownPad, setOwnPad] = useState(false)
+  /** The organization's shared signature (Settings, Owner signature), the one every new invoice already carries. */
+  const [profileSign, setProfileSign] = useState('')
+  useEffect(() => {
+    let alive = true
+    void readOwnerProfile(user.orgId).then((found) => {
+      if (alive) setProfileSign(found?.signatureDataUrl ?? '')
+    })
+    return () => {
+      alive = false
+    }
+  }, [user.orgId])
   /** How many strokes are on the pad. 0 means an empty pad and nothing to save. */
   const [count, setCount] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -244,12 +281,26 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
   }
 
   /** Save what is on the pad: the one write that touches a signature. */
-  async function savePad(): Promise<boolean> {
+  async function savePad(saved?: string): Promise<boolean> {
     if (busy) return false
-    const dataUrl = exportPng()
+    const dataUrl = saved ?? exportPng()
     if (!dataUrl) {
       setError('Sign on the pad first, then save the signature.')
       return false
+    }
+    /*
+     * ITEM 2 — a new invoice has no document yet. The drawing is kept in memory here and written by
+     * the form onto the invoice it has just created, in the same Save, so nobody can end up with a
+     * signature saved against an invoice that was never created.
+     */
+    if (draft) {
+      strokes.current = []
+      setCount(0)
+      setDrawing(false)
+      setOwnPad(false)
+      setWaiting({ dataUrl })
+      setNote('Signature ready. It is saved with the invoice when you press Save.')
+      return true
     }
     setBusy(true)
     setError(null)
@@ -264,6 +315,7 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
       strokes.current = []
       setCount(0)
       setDrawing(false)
+      setOwnPad(false)
       setNote('Signature saved.')
       // THIS TASK, ITEM 2: the signature can be the last of the three things a client's copy needs,
       // so it runs the same trigger a payment runs, and nothing is said when it is not the last.
@@ -285,6 +337,12 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
   async function remove() {
     if (busy) return
     if (!window.confirm('Delete this signature?')) return
+    if (draft) {
+      setWaiting(null)
+      setDrawing(false)
+      setNote('Signature deleted.')
+      return
+    }
     setBusy(true)
     setError(null)
     setNote(null)
@@ -304,6 +362,7 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
   useImperativeHandle(ref, () => ({
     waiting: () => count > 0,
     flush: () => (count > 0 ? savePad() : Promise.resolve(false)),
+    collect: () => (draft ? { dataUrl: waiting?.dataUrl, stampOn: draftStamp } : null),
   }))
 
   /**
@@ -315,6 +374,13 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
    */
   async function flipStamp() {
     if (busy) return
+    // ITEM 2: on a new invoice the toggle is a choice kept in memory, written onto the invoice Save
+    // creates. No confirmation either way, exactly like a saved invoice.
+    if (draft) {
+      setDraftStamp((on) => !on)
+      setNote(draftStamp ? 'Paid stamp off.' : 'Paid stamp on. It shows when the invoice is saved.')
+      return
+    }
     const before = findInvoice(invoiceId)
     if (!before) return
     setBusy(true)
@@ -347,8 +413,10 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
 
   /** Nothing signed and nothing drawn: the pad, with Undo, Clear and Save signature beside it. */
   const showPad = drawing || !signed
+  /** The organization's saved signature is offered before a blank pad. */
+  const offerProfile = showPad && profileSign !== '' && !ownPad
   /** Whether the invoice carries the PAID stamp right now, read live from the invoice store. */
-  const stamped = Boolean(invoiced?.stampOn)
+  const stamped = draft ? draftStamp : Boolean(invoiced?.stampOn)
 
   return (
     <section className="app-card">
@@ -357,7 +425,34 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
         <span className="text-[12px] text-muted">The owner signs, and it prints on the invoice</span>
       </div>
 
-      {showPad ? (
+      {offerProfile ? (
+        <div className="mt-3 space-y-2">
+          <div className="owner-sign">
+            <img className="owner-sign__image" src={profileSign} alt="The saved signature" />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-dark admin-small" onClick={() => void savePad(profileSign)} disabled={busy}>
+              {busy ? 'Saving…' : 'Use as it is'}
+            </button>
+            <button
+              type="button"
+              className="btn-line admin-small"
+              onClick={() => {
+                clear()
+                setOwnPad(true)
+              }}
+              disabled={busy}
+            >
+              Clear and sign again
+            </button>
+            {signed ? (
+              <button type="button" className="btn-line admin-small" onClick={() => setDrawing(false)} disabled={busy}>
+                Cancel
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : showPad ? (
         <div className="mt-3 space-y-2">
           <div className="relative w-full">
             <canvas
@@ -389,6 +484,19 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
             <button type="button" className="btn-dark admin-small" onClick={() => void savePad()} disabled={busy || count === 0}>
               {busy ? 'Saving…' : 'Save signature'}
             </button>
+            {profileSign ? (
+              <button
+                type="button"
+                className="btn-line admin-small"
+                onClick={() => {
+                  clear()
+                  setOwnPad(false)
+                }}
+                disabled={busy}
+              >
+                Use saved signature
+              </button>
+            ) : null}
             {signed ? (
               <button
                 type="button"
@@ -396,6 +504,7 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
                 onClick={() => {
                   clear()
                   setDrawing(false)
+                  setOwnPad(false)
                 }}
                 disabled={busy}
               >
@@ -426,6 +535,7 @@ export const OwnerSignatureCard = forwardRef<OwnerSignatureHandle, Props>(functi
               className="btn-line admin-small"
               onClick={() => {
                 clear()
+                setOwnPad(false)
                 setDrawing(true)
               }}
               disabled={busy}

@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node scripts/make-icons.mjs && vite build && node scripts/finish-build.mjs && node scripts/make-download.mjs && node scripts/make-single-file.mjs",
+    "build": "node scripts/stamp-build.mjs && node scripts/make-icons.mjs && vite build && node scripts/finish-build.mjs && node scripts/make-download.mjs && node scripts/make-single-file.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/phase4-test.mjs",
-    "check": "node scripts/check-build.mjs && node scripts/check-download.mjs && node scripts/check-vars.mjs"
+    "check": "node scripts/check-build.mjs && node scripts/check-download.mjs && node scripts/check-vars.mjs",
+    "ship": "npm run typecheck && npm run build && firebase deploy --only hosting --project ls-invoice-34687"
   },
   "dependencies": {
     "firebase": "^11.10.0",

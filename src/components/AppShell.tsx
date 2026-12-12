@@ -11,13 +11,40 @@ import { ServicesPanel } from './ServicesPanel'
 import { OfficesPanel } from './OfficesPanel'
 import { SettingsPanel } from './SettingsPanel'
 import { OwnershipPanel } from './OwnershipPanel'
-import { needsEmailVerification, resendVerificationEmail, watchOwnProfile, type SignedInUser } from '../data/auth'
+import { needsEmailVerification, resendVerificationEmail, setAccessOffLine, watchOwnProfile, type SignedInUser } from '../data/auth'
 import { listInvoices } from '../data/invoices'
 import { listClients } from '../data/clients'
 import { pendingDecisionInvoices } from '../data/demurrage'
 import { DemurragePanel } from './DemurragePanel'
 import { WorkshopPanel } from './WorkshopPanel'
 import { ReportsPanel } from './ReportsPanel'
+import { PaymentConfirmPrompt } from './PaymentConfirmPrompt'
+import { NotificationBell } from './NotificationBell'
+import { pickReport } from '../lib/reportPick'
+
+/** The reports listed under Reports in the side menu: one press opens that report alone. */
+const REPORT_MENU: { id: string; label: string }[] = [
+  { id: 'executive', label: 'Executive Overview' },
+  { id: 'financial', label: 'Financial Detail' },
+  { id: 'clients', label: 'Client Performance' },
+  { id: 'levels', label: 'Service levels' },
+  { id: 'executive:months', label: 'This month against last month' },
+  { id: 'executive:standard-express', label: 'Standard and Express' },
+  { id: 'executive:position', label: 'Paid against unpaid' },
+  { id: 'executive:demurrage', label: 'Demurrage accrued' },
+  { id: 'executive:trend', label: 'Revenue trend, last six months' },
+  { id: 'financial:method', label: 'Income by payment method' },
+  { id: 'financial:status', label: 'Status breakdown' },
+  { id: 'financial:category', label: 'Revenue by service category' },
+  { id: 'financial:levels', label: 'Express and Standard' },
+  { id: 'financial:levels-categories', label: 'Express revenue by service category' },
+  { id: 'clients:top', label: 'Top clients by revenue' },
+  { id: 'clients:new', label: 'New and returning clients' },
+  { id: 'clients:touches', label: 'Touches per client' },
+  { id: 'clients:balances', label: 'Outstanding balance per client' },
+  { id: 'levels:service-cards', label: 'Standard and Express in this period' },
+  { id: 'levels:service-months', label: 'Standard and Express, month by month' },
+]
 import { resumeWaiting, startSync, watchQueues } from '../data/sync'
 import { writeAudit } from '../data/audit'
 import { IDLE_MINUTES, useIdleTimeout } from '../lib/idle'
@@ -177,6 +204,17 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
   /** Phase 19: the sub account in view. A staff login is pinned to its own and never sees this. */
   const [scope, setScope] = useState<string>(() => selectedOffice())
   /**
+   * STEP 0, ITEM 2 — PROFILE FIRST.
+   *
+   * The person's own office is only known once the assignments and the offices have come back from
+   * the server, and every one of those answers lives in memory only, so on a fresh load or a reload
+   * the first paint used to know nothing: the app looked like "All offices" for a second or two. An
+   * office login saw the Admin tile, the Reports tile and the sub account selector in that window
+   * and watched them disappear. This flag keeps the whole shell off screen — no sidebar, no tiles,
+   * no selector, no Admin, no Reports — until the office is known.
+   */
+  const [scopeReady, setScopeReady] = useState(false)
+  /**
    * PHASE 32, ITEM 2: the list of sub accounts is listened to, so one created or edited on another
    * device turns up in the switcher by itself. Calling the hook is what makes this screen redraw.
    */
@@ -218,13 +256,22 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
   useEffect(() => {
     let live = true
     void (async () => {
-      await loadOfficeAssignments(user.orgId)
-      if (!live) return
-      await loadOffices(user.orgId)
-      if (!live) return
-      setScope(selectedOffice())
-      // PHASE 32, ITEM 2: from here on the list of sub accounts keeps itself up to date.
-      await watchOffices(user.orgId)
+      try {
+        await loadOfficeAssignments(user.orgId)
+        if (!live) return
+        await loadOffices(user.orgId)
+        if (!live) return
+        setScope(selectedOffice())
+        // PHASE 32, ITEM 2: from here on the list of sub accounts keeps itself up to date.
+        await watchOffices(user.orgId)
+      } catch {
+        // Offline, or a refused read: there is nothing to scope to yet. The shell stays on the
+        // "Opening your account…" line rather than guessing "All offices" for a staff login.
+        return
+      } finally {
+        // STEP 0, ITEM 2: only now is the person's own office known, so only now may the shell draw.
+        if (live) setScopeReady(true)
+      }
     })()
     return () => {
       live = false
@@ -256,6 +303,13 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
             target: user.email,
             detail: `${user.email} was signed out: ${change.reason}`,
           })
+          // STEP 0, ITEM 3: leave one plain sentence behind for the sign-in screen, so the person is
+          // told why they are out rather than dropped on a blank card.
+          setAccessOffLine(
+            change.reason && change.reason !== 'signed-out'
+              ? 'Your access was switched off'
+              : 'You were signed out',
+          )
           onIdle()
           return
         }
@@ -490,7 +544,7 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
       id: 'reports',
       label: 'Reports',
       icon: 'chart',
-      links: [{ id: 'reports-all', label: 'All reports', route: '/app/reports' }],
+      links: REPORT_MENU.map((item) => ({ id: `reports-${item.id}`, label: item.label, route: '/app/reports' as const })),
     })
   }
 
@@ -547,14 +601,11 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
     setMenuOpen(false)
     const memory = await readScreen(user.email, id)
     const stored = memory?.route as Route | undefined
-    const route: Route = stored && tabOf(stored) === id ? stored : fallback
+    // The Invoices tile always opens the list: an invoice looked at before is not reopened on its own.
+    const route: Route = stored && tabOf(stored) === id && stored !== '/app/invoices/open' ? stored : fallback
     const key = sectionForRoute(route)
     if (key && !sectionVisible(key)) {
       onNavigate(fallback)
-      return
-    }
-    if (route === '/app/invoices/open' && memory?.id) {
-      onNavigate('/app/invoices/open', memory.id)
       return
     }
     if (route === '/app/invoices/new') {
@@ -664,14 +715,31 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
     onSignOut()
   }
 
+  /**
+   * STEP 0, ITEM 2 — until the profile and the person's own office are known, the shell is not drawn
+   * at all. That is what stops an office login ever seeing the sub account selector, "All offices",
+   * Admin or Reports, even for a frame.
+   */
+  if (!scopeReady) {
+    return (
+      <main className="auth-wait" aria-live="polite">
+        <p>Opening your account…</p>
+      </main>
+    )
+  }
+
   return (
     <div className="app-shell">
+      <PaymentConfirmPrompt user={user} />
       <SideMenu
         open={menuOpen}
         tiles={tiles}
         groups={menuGroups}
         onTile={openTile}
-        onLink={(link) => go(link.route)}
+        onLink={(link) => {
+          if (link.id.startsWith('reports-')) pickReport(link.id.slice('reports-'.length))
+          go(link.route)
+        }}
         onHome={() => go('/app/home')}
         onClose={() => setMenuOpen(false)}
       />
@@ -693,6 +761,7 @@ export function AppShell({ tab, route, invoiceId, user, onNavigate, onSignOut, o
               with them, so there is never a second one. Settings and Sync are still in the menu and
               on the home tiles. */}
           <div className="app-top__tools">
+            <NotificationBell user={user} onOpenInvoice={(id) => go('/app/invoices/open', id)} />
             <span className="tag">{rolePill}</span>
             <button type="button" className="app-signout" onClick={signOutNow}>
               Sign out

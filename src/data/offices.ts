@@ -69,7 +69,7 @@ export const NO_SUB_ACCOUNT = 'No sub account yet'
  * Seventeen sections, every one of them a real switch that an owner or an admin may turn either way:
  * the eight a sub account starts with, and the nine that start off because they are the owner's and
  * the admins' own view of the business — Reports, Admin, Organization profile, Sub accounts, Admins
- * and ownership, Rebuild clients, Invoice numbers, Firebase, Install and offline.
+ * and ownership, Rebuild clients, Invoice numbers, Firebase.
  *
  * They all start where the person asked for them to start. A sub account whose document was written
  * before this existed has no `sections` map at all, so it reads as exactly these starting values.
@@ -91,7 +91,6 @@ export const SECTION_KEYS = [
   'rebuild',
   'numbering',
   'firebase',
-  'install',
 ] as const
 
 export type OfficeSectionKey = (typeof SECTION_KEYS)[number]
@@ -116,10 +115,9 @@ export const SECTION_LABELS: Record<OfficeSectionKey, string> = {
   rebuild: 'Rebuild clients',
   numbering: 'Invoice numbers',
   firebase: 'Firebase',
-  install: 'Install and offline',
 }
 
-/** The nine that start off, because they are the owner's and the admins' own view of the business. */
+/** The eight that start off, because they are the owner's and the admins' own view of the business. */
 export const SECTIONS_OFF_BY_DEFAULT: OfficeSectionKey[] = [
   'reports',
   'admin',
@@ -129,7 +127,6 @@ export const SECTIONS_OFF_BY_DEFAULT: OfficeSectionKey[] = [
   'rebuild',
   'numbering',
   'firebase',
-  'install',
 ]
 
 /**
@@ -946,9 +943,37 @@ export async function saveOfficeToFirestore(office: Office): Promise<void> {
   if (!db) return
   try {
     const { doc, setDoc } = await import('firebase/firestore')
-    await setDoc(doc(db, OFFICES_COLLECTION, office.id), officeDoc(office), { merge: true })
+    await setDoc(doc(db, OFFICES_COLLECTION, office.id), officeDoc(office))
   } catch {
     /* offline or refused by the rules: the device keeps the change and the next load retries */
+  }
+}
+
+/**
+ * Write one sub account to the database and SAY what happened. An empty answer means it is saved;
+ * anything else is the reason it was not, so a switch that other devices never heard about is never
+ * silent. A sub account with no business id yet is given the signed-in person's, which the rules need.
+ */
+export async function saveOfficeNow(officeId: string, orgId = ''): Promise<string> {
+  const all = readAll()
+  const index = all.findIndex((office) => office.id === officeId)
+  if (index < 0) return 'That sub account is no longer on this device.'
+  let office = all[index]
+  if (!office.orgId && orgId) {
+    office = { ...office, orgId }
+    all[index] = office
+    writeAll(all)
+  }
+  const db = await firestoreDb()
+  if (!db) return 'The database is not connected, so other devices have not been told.'
+  try {
+    const { doc, setDoc } = await import('firebase/firestore')
+    await setDoc(doc(db, OFFICES_COLLECTION, office.id), officeDoc(office))
+    return ''
+  } catch (error) {
+    const code = String((error as { code?: unknown })?.code ?? '')
+    if (code.includes('permission')) return 'The database refused this change, so other devices have not been told.'
+    return `Not saved to the database: ${error instanceof Error ? error.message : 'no reason given'}`
   }
 }
 
@@ -1002,7 +1027,15 @@ export async function loadOffices(orgId = ''): Promise<Office[]> {
       if (one.exists()) fromCloud.push(officeFromDoc(one.id, one.data() as Record<string, unknown>))
     }
     const byId = new Map(readAll().map((office) => [office.id, office]))
-    for (const office of fromCloud) byId.set(office.id, office)
+    for (const office of fromCloud) {
+      const here = byId.get(office.id)
+      // A change made here a moment ago, not yet heard back, is kept and sent again.
+      if (here && here.updatedAt > office.updatedAt) {
+        if (viewerIsAdmin()) void saveOfficeToFirestore(here)
+        continue
+      }
+      byId.set(office.id, office)
+    }
     writeAll([...byId.values()])
     if (viewerIsAdmin()) {
       const held = new Set(fromCloud.map((office) => office.id))

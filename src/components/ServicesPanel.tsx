@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Icon } from './Icon'
 import { DraftCard } from './DraftCard'
+import { Fold } from './Fold'
 import { formatNaira } from '../lib/format'
 import { can } from '../data/users'
 import { listCategories, listServices, loadServices, removeCategory, removeService, saveCategory, saveService, setServiceActive, type Service, type ServiceCategory } from '../data/services'
@@ -206,9 +207,6 @@ export function ServicesPanel({ user, onBack }: ServicesPanelProps) {
             <button type="button" className="btn-line admin-small" onClick={() => setTick((value) => value + 1)}>
               Retry
             </button>
-            <button type="button" className="btn-line admin-small" onClick={() => window.location.reload()}>
-              Reload the page
-            </button>
           </div>
         </section>
       ) : null}
@@ -220,6 +218,7 @@ export function ServicesPanel({ user, onBack }: ServicesPanelProps) {
       ) : null}
 
       {mayManage ? (
+        <Fold title="Service categories" forceOpen={Boolean(editingCategory)}>
         <section className="app-card">
           <h3 className="text-[15px] font-semibold text-ink">
             {editingCategory ? `Rename ${editingCategory.name}` : 'Service categories'}
@@ -333,9 +332,11 @@ export function ServicesPanel({ user, onBack }: ServicesPanelProps) {
             </ul>
           ) : null}
         </section>
+        </Fold>
       ) : null}
 
       {mayManage ? (
+        <Fold title="Add a service" forceOpen={Boolean(editing) || serviceDraft.waiting}>
         <section className="app-card">
           <h3 className="text-[15px] font-semibold text-ink">{editing ? `Edit ${editing.name}` : 'Add a service'}</h3>
           <div className="admin-grid mt-2">
@@ -390,13 +391,14 @@ export function ServicesPanel({ user, onBack }: ServicesPanelProps) {
             ) : null}
           </div>
         </section>
+        </Fold>
       ) : null}
 
       {error ? (
-        <p className="rounded-[6px] border border-gold-deep bg-gold-wash px-3 py-2 text-[13px] leading-5 text-ink">{error}</p>
+        <p className="rounded-[6px] border border-gold-deep bg-gold-wash px-2 py-1 text-[12px] leading-4 text-ink">{error}</p>
       ) : null}
       {notice ? (
-        <p className="rounded-[6px] border border-line bg-gold-wash px-3 py-2 text-[13px] leading-5 text-ink">{notice}</p>
+        <p className="rounded-[6px] border border-line bg-gold-wash px-2 py-1 text-[12px] leading-4 text-ink">{notice}</p>
       ) : null}
 
       <ul className="flex flex-col gap-2">

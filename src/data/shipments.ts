@@ -112,6 +112,14 @@ export interface ShipmentItem {
    */
   serviceLevel?: string
   pickupDate?: string
+  /**
+   * STEP 0, ITEM 13 — the customer's name travels with the item.
+   *
+   * The destination office's card leads with it, so a person working on the item knows whose it is
+   * without opening the invoice. Optional, so a shipment written by an older build still reads and
+   * the screens fall back to the invoice the line came from.
+   */
+  customerName?: string
 }
 
 export interface ShipmentPerson {
@@ -188,6 +196,8 @@ export function itemOfLine(invoice: Invoice, line: InvoiceLine): ShipmentItem {
     quantity: Number.isFinite(line.quantity) ? line.quantity : 0,
     serviceLevel: invoice.speed === 'express' ? 'express' : 'standard',
     pickupDate: clean(invoice.pickupDate, 40),
+    // STEP 0, ITEM 13: whose item it is, carried so the destination office can say it.
+    customerName: clean(invoice.clientName, 200),
   }
 }
 
@@ -284,7 +294,10 @@ export function shipmentReason(error: unknown): string {
 export async function watchShipments(orgId: string): Promise<void> {
   const db = await firestoreDb()
   if (!db) return
-  const office = officeScopeForQuery() || currentOfficeId()
+  // An owner or admin always listens to the whole business, whichever sub account they are looking
+  // at: the screen narrows the list. Listening to one sub account only is what left "All offices"
+  // empty after an admin had looked inside a single office.
+  const office = officeScopeForQuery()
   // ITEM 7 — every read carries the signed-in person's own orgId, and the sub account as well
   // whenever the view has one. Two equality conditions, which the database answers with no
   // composite index at all.

@@ -51,6 +51,7 @@ import { newId, nowIso } from '../lib/id'
 import { firestoreDb } from '../lib/firebase'
 import { currentOfficeId, emptyOfficeSnapshot, findOffice, inScope, officeOf, officeOfRecord, officeScopeForQuery, officeSnapshotFor, sameBusiness, writingOffice, type OfficeSnapshot } from './offices'
 import { readSettings, type BusinessSettings } from './settings'
+import { readOwnerProfile } from './ownerProfile'
 import {
   demurrageChargedDays,
   demurrageTerms,
@@ -110,6 +111,12 @@ export interface PickupSignature {
    * Optional, so a collection saved before this phase reads exactly as it did.
    */
   collectedOn?: string
+  /**
+   * What the handover box said about an unpaid balance at the moment of collection, in its own short
+   * words ("Paid, invoice not made yet", "Discounted or free", "Paid, not confirmed yet"). Left out
+   * when nothing was ticked, so an older pickup reads exactly as it did.
+   */
+  balanceNote?: string
 }
 
 /**
@@ -146,6 +153,14 @@ export interface InvoiceLine {
   amountKobo: number
   notPaid: boolean
   /**
+   * This line's own service level. A line saved before this change has none and counts as the
+   * invoice's own level, so older invoices read exactly as they did.
+   */
+  speed?: InvoiceSpeed
+  /** This line's own Express days and Express amount (kobo), kept only while the line is Express. */
+  expressDays?: number
+  expressAmountKobo?: number
+  /**
    * PHASE 8, item 1: the member of staff this line is being worked on by, as the staff list has
    * them — their email and their name. Absent, or empty, means nobody has been given it yet.
    * Both are optional, so an invoice saved before this phase still reads exactly as it did.
@@ -160,6 +175,13 @@ export interface InvoiceLine {
    * reads them breaks.
    */
   assignedPeople?: { email?: string; name: string }[]
+  /** When the line was first given to somebody; the round stamp on a staff work list can show it. */
+  assignedAt?: string
+  /**
+   * When two or more people share one line: the part of the treatment each of them does, keyed by the
+   * person's email (or lower-case name when they have none). Absent means nothing was split.
+   */
+  duties?: Record<string, string[]>
   /**
    * PHASE 8, item 2: where the item is — 'in-office', 'ready' or 'collected'. Absent means it has
    * not been moved yet, which counts as 'in-office'. Collecting an item writes 'collected'.
@@ -312,6 +334,12 @@ export interface Invoice {
    * when it went, and every invoice the same note covered. Absent until the person presses Send.
    */
   deliveryNote?: { id: string; fileName: string; sentAt: string; invoices: string[] } | null
+  /**
+   * TREAT UNPAID: the office asked for the items to be worked on before they are paid. The items go
+   * to Assigned at once; the owner and the admins are told and may decline. `moved` and `movedAt`
+   * are set when the office chooses to start demurrage on the unpaid items.
+   */
+  treatUnpaid?: TreatUnpaid | null
   subtotalKobo: number
   totalKobo: number
   paidKobo: number
@@ -609,6 +637,11 @@ let listeningKey = ''
 let loadingScope = false
 let lastProblem = ''
 const watchers = new Set<() => void>()
+/** The safety net around the live listener (see watchInvoices). */
+let lastAnswerAt = 0
+let pollTimer = 0
+let wokenUp = false
+let refreshFromServer: (() => Promise<void>) | null = null
 let notifyQueued = false
 /**
  * The invoice numbers the SERVER has confirmed — from the listener, and from every write that came
@@ -814,28 +847,83 @@ export async function watchInvoices(orgId: string): Promise<void> {
     if (mine) filters.push(where('officeId', '==', mine))
     stopListening?.()
     listeningKey = key
-    stopListening = onSnapshot(
-      filters.length > 0 ? query(collection(db, INVOICES_COLLECTION), ...filters) : query(collection(db, INVOICES_COLLECTION)),
-      (snapshot) => {
-        const rows: Invoice[] = []
-        serverNumbers.clear()
-        snapshot.forEach((item) => {
-          const data = item.data() as Invoice
-          if (isInvoice(data)) {
-            rows.push(withOffice({ ...data, id: data.id || item.id }))
-            if (data.number) serverNumbers.add(data.number)
-          }
-        })
-        lastProblem = ''
-        loadingScope = false
-        publish(rows)
-      },
+    const invoicesQuery =
+      filters.length > 0 ? query(collection(db, INVOICES_COLLECTION), ...filters) : query(collection(db, INVOICES_COLLECTION))
+    const takeRows = (
+      snapshot: { forEach: (visit: (item: { data: () => unknown; id: string }) => void) => void },
+      fromServer: boolean,
+    ) => {
+      const rows: Invoice[] = []
+      serverNumbers.clear()
+      snapshot.forEach((item) => {
+        const data = item.data() as Invoice
+        if (isInvoice(data)) {
+          rows.push(withOffice({ ...data, id: data.id || item.id }))
+          if (data.number) serverNumbers.add(data.number)
+        }
+      })
+      lastProblem = ''
+      loadingScope = false
+      // Only an answer from the SERVER counts: one read from this device's own cache does not.
+      if (fromServer) lastAnswerAt = Date.now()
+      publish(rows)
+    }
+    lastAnswerAt = 0
+    const unsubscribe = onSnapshot(
+      invoicesQuery,
+      (snapshot) => takeRows(snapshot, !snapshot.metadata.fromCache),
       (error) => {
         lastProblem = reasonOf(error)
         loadingScope = false
         notifyScreens()
       },
     )
+    /*
+     * A SAFETY NET FOR BROWSERS WHOSE LIVE CHANNEL DOES NOT STAY OPEN (some phone browsers, Samsung
+     * Internet among them). The listener above is still the main way records arrive. This also asks
+     * the SERVER directly: shortly after the screen opens if the listener has said nothing, every
+     * 15 seconds while the listener stays silent, and whenever the app comes back to the front, the
+     * network returns, or the tab has been away for a while. What it reads goes through the same
+     * path as the listener, so nothing old is ever shown in place of what the server holds.
+     */
+    refreshFromServer = async () => {
+      try {
+        const { getDocsFromServer } = await import('firebase/firestore')
+        takeRows(await getDocsFromServer(invoicesQuery), true)
+      } catch {
+        /* offline: the listener keeps trying, and the next attempt asks again */
+      }
+    }
+    if (pollTimer) window.clearInterval(pollTimer)
+    window.setTimeout(() => {
+      if (listeningKey === key && lastAnswerAt === 0) void refreshFromServer?.()
+    }, 6000)
+    pollTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      if (lastAnswerAt === 0) void refreshFromServer?.()
+    }, 15000)
+    if (!wokenUp) {
+      wokenUp = true
+      let hiddenAt = 0
+      const wake = () => {
+        if (document.visibilityState === 'hidden') {
+          hiddenAt = Date.now()
+          return
+        }
+        if (hiddenAt && Date.now() - hiddenAt > 30000) void refreshFromServer?.()
+        hiddenAt = 0
+      }
+      document.addEventListener('visibilitychange', wake)
+      window.addEventListener('online', () => void refreshFromServer?.())
+      window.addEventListener('focus', () => {
+        if (Date.now() - lastAnswerAt > 60000) void refreshFromServer?.()
+      })
+    }
+    stopListening = () => {
+      unsubscribe()
+      if (pollTimer) window.clearInterval(pollTimer)
+      pollTimer = 0
+    }
   } catch (error) {
     lastProblem = reasonOf(error)
     loadingScope = false
@@ -1063,7 +1151,42 @@ export async function assignUnassignedOffice(officeId: string, fromOfficeId = ''
 export function recordsInOffice(officeId: string): Invoice[] {
   return readStore()
     .filter((invoice) => officeOfRecord(invoice.officeId || invoice.office?.officeId) === officeId)
-    .sort((a, b) => b.issuedAt.localeCompare(a.issuedAt))
+    .sort(byRaisedNewestFirst)
+}
+
+/**
+ * ITEM 7 — NEWEST FIRST, EVERYWHERE, AND WHAT THAT MEANS HERE.
+ *
+ * Every list used to sort on `issuedAt` with `localeCompare`, a text comparison. That is right for
+ * plain dates but wrong the moment two invoices share a day: they stayed in whatever order the
+ * records arrived in, so the list could reshuffle itself between reads. Nothing sorted on when an
+ * invoice was actually raised, and nothing broke a same-day tie.
+ *
+ * This comparator is the one every list now uses. First the invoice's own date, newest day first,
+ * read as numbers out of the ISO string rather than compared as text (so 2026-11-29 always beats
+ * 2026-11-26, and a missing date sorts last). Then, for two invoices dated the same day, the one
+ * raised more recently comes first — `createdAt`, the real timestamp written when the invoice was
+ * created, not last-edited and never the invoice number.
+ */
+function raisedDay(invoice: Invoice): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(invoice.issuedAt || invoice.createdAt || '')
+  if (!match) return 0
+  return Number(match[1]) * 10000 + Number(match[2]) * 100 + Number(match[3])
+}
+
+function raisedAtTime(invoice: Invoice): number {
+  const parsed = Date.parse(invoice.createdAt || invoice.issuedAt || '')
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+export function byRaisedNewestFirst(left: Invoice, right: Invoice): number {
+  const dayOfLeft = raisedDay(left)
+  const dayOfRight = raisedDay(right)
+  if (dayOfLeft !== dayOfRight) return dayOfRight - dayOfLeft
+  const atOfLeft = raisedAtTime(left)
+  const atOfRight = raisedAtTime(right)
+  if (atOfLeft !== atOfRight) return atOfRight - atOfLeft
+  return 0
 }
 
 export function listInvoices(orgId = 'local'): Invoice[] {
@@ -1075,7 +1198,7 @@ export function listInvoices(orgId = 'local'): Invoice[] {
   return readStore()
     .filter((invoice) => sameBusiness(invoice.orgId, orgId))
     .filter((invoice) => inScope(invoice.officeId || invoice.office?.officeId))
-    .sort((a, b) => b.issuedAt.localeCompare(a.issuedAt))
+    .sort(byRaisedNewestFirst)
 }
 
 /**
@@ -1281,6 +1404,16 @@ export async function createInvoice(
     createdBy: actor.email,
     createdAt: at,
     updatedAt: at,
+  }
+  // The owner's shared signature, signed once in Settings, goes on every new invoice, whoever raises it.
+  const shared = await readOwnerProfile(actor.orgId)
+  if (shared) {
+    invoice.ownerSignature = {
+      dataUrl: shared.signatureDataUrl,
+      name: shared.signatoryName,
+      email: shared.signedByEmail,
+      signedAt: at,
+    }
   }
   return createDocument(invoice, office.officeId || '', settings.invoicePrefix)
 }
@@ -1846,15 +1979,17 @@ export async function setPickupSignature(
 /* ------------------------------------------- this task: the owner's signature */
 
 /**
- * THE THREE THINGS A CLIENT'S COPY NEEDS (this task, item 2): the owner's signature, the PAID
- * stamp switched on, and at least one payment recorded — in whatever order they happened. Send
+ * THE TWO THINGS A CLIENT'S COPY NEEDS: the owner's signature and at least one payment recorded (the PAID
+ * stamp is optional and only decides whether the copy carries it) — in whatever order they happened. Send
  * invoice is offered, and the PDF is queued for Incoming Invoices, exactly when all three are
  * true. This returns the names of the ones still missing, so the screen can say which.
  */
 export function sendBlockers(invoice: Invoice): string[] {
   const missing: string[] = []
   if (!isOwnerSigned(invoice)) missing.push("the owner's signature")
-  if (invoice.stampOn !== true) missing.push('the PAID stamp')
+  // The PAID stamp is no longer needed to send: an office may send an unstamped copy, and a copy
+  // that reaches Incoming Invoices without the stamp is replaced by a newer stamped one when the
+  // owner switches the stamp on.
   if (!hasRecordedPayment(invoice)) missing.push('a payment')
   return missing
 }
@@ -1866,6 +2001,87 @@ export function sendBlockers(invoice: Invoice): string[] {
 export const OWNER_SIGNATURE_MAX_CHARS = 250 * 1024
 
 /** Has the owner's signature been drawn and saved on this invoice? */
+/** The state of a Treat Unpaid request, as stored on the invoice. */
+export interface TreatUnpaid {
+  status: 'notified' | 'permitted' | 'declined'
+  by: string
+  at: string
+  decidedBy?: string
+  decidedAt?: string
+  moved?: boolean
+  movedAt?: string
+}
+
+/** Is this invoice being treated before payment right now? Ends the moment nothing is owed. */
+export function treatActive(invoice: Invoice): boolean {
+  const treat = invoice.treatUnpaid
+  return Boolean(treat) && (treat!.status === 'notified' || treat!.status === 'permitted') && invoice.balanceKobo > 0
+}
+
+/** The short tag an invoice or item carries for Treat Unpaid, or '' when it has none. */
+export function treatTag(invoice: Invoice): string {
+  const treat = invoice.treatUnpaid
+  if (!treat) return ''
+  if (treat.status === 'declined') return invoice.balanceKobo > 0 ? 'Treat Unpaid · Declined' : ''
+  if (!treatActive(invoice)) return ''
+  if (invoice.lines.some((line) => line.workApproved === true)) return 'Treated Unpaid'
+  return treat.status === 'permitted' ? 'Treat Unpaid · Permitted' : 'Treat Unpaid · Notified'
+}
+
+/** The office presses Treat Unpaid: the items may be worked on before they are paid. */
+export async function requestTreatUnpaid(
+  id: string,
+  actor: { email: string; role: 'admin' | 'staff'; permissions?: Record<string, boolean> },
+): Promise<Invoice> {
+  const current = readStore()
+  const existing = current.find((invoice) => invoice.id === id)
+  if (!existing) throw new Error('That invoice is no longer saved.')
+  if (!mayCreateInvoices(actor)) throw new Error('Treat Unpaid needs the Create invoices permission, or an admin.')
+  if (existing.balanceKobo <= 0) throw new Error('Nothing is owed on this invoice, so there is nothing to treat unpaid.')
+  if (treatActive(existing)) return existing
+  const at = nowIso()
+  const saved: Invoice = { ...existing, treatUnpaid: { status: 'notified', by: actor.email, at }, updatedAt: at }
+  await writeStore(current.map((invoice) => (invoice.id === id ? saved : invoice)))
+  return saved
+}
+
+/** The owner or an admin answers a Treat Unpaid request. Declining puts the invoice back to unpaid. */
+export async function answerTreatUnpaid(
+  id: string,
+  decision: 'permitted' | 'declined',
+  actor: { email: string; role: 'admin' | 'staff' },
+): Promise<Invoice> {
+  const current = readStore()
+  const existing = current.find((invoice) => invoice.id === id)
+  if (!existing) throw new Error('That invoice is no longer saved.')
+  if (actor.role !== 'admin') throw new Error('Only the owner or an admin can answer a Treat Unpaid request.')
+  if (!existing.treatUnpaid) return existing
+  const at = nowIso()
+  const saved: Invoice = {
+    ...existing,
+    treatUnpaid: { ...existing.treatUnpaid, status: decision, decidedBy: actor.email, decidedAt: at },
+    updatedAt: at,
+  }
+  await writeStore(current.map((invoice) => (invoice.id === id ? saved : invoice)))
+  return saved
+}
+
+/** Start demurrage on the unpaid items of a treated invoice, when the office chooses to. */
+export async function moveTreatToDemurrage(
+  id: string,
+  actor: { email: string; role: 'admin' | 'staff'; permissions?: Record<string, boolean> },
+): Promise<Invoice> {
+  const current = readStore()
+  const existing = current.find((invoice) => invoice.id === id)
+  if (!existing) throw new Error('That invoice is no longer saved.')
+  if (!mayCreateInvoices(actor)) throw new Error('This needs the Create invoices permission, or an admin.')
+  if (!existing.treatUnpaid || existing.treatUnpaid.moved === true) return existing
+  const at = nowIso()
+  const saved: Invoice = { ...existing, treatUnpaid: { ...existing.treatUnpaid, moved: true, movedAt: at }, updatedAt: at }
+  await writeStore(current.map((invoice) => (invoice.id === id ? saved : invoice)))
+  return saved
+}
+
 export function isOwnerSigned(invoice: Invoice): boolean {
   const dataUrl = invoice.ownerSignature?.dataUrl
   return typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')
@@ -1999,11 +2215,20 @@ export async function setLineAssignees(
     const copy: InvoiceLine = { ...line }
     if (next.length === 0) {
       delete copy.assignedPeople
+      delete copy.assignedAt
+      delete copy.duties
       delete copy.assignedTo
       delete copy.assignedName
       return copy
     }
     copy.assignedPeople = next
+    copy.assignedAt = line.assignedAt || nowIso()
+    if (copy.duties) {
+      const keep = new Set(next.map((person) => (person.email || person.name).trim().toLowerCase()))
+      const left = Object.fromEntries(Object.entries(copy.duties).filter(([key]) => keep.has(key)))
+      if (Object.keys(left).length > 0 && next.length > 1) copy.duties = left
+      else delete copy.duties
+    }
     if (next[0].email) copy.assignedTo = next[0].email
     else delete copy.assignedTo
     copy.assignedName = next[0].name
@@ -2013,6 +2238,35 @@ export async function setLineAssignees(
   const saved: Invoice = { ...existing, lines, updatedAt: nowIso() }
   await writeStore(current.map((invoice) => (invoice.id === id ? saved : invoice)))
   void actor
+  return saved
+}
+
+/**
+ * Which part of the treatment each person on a shared line does. Keys are the person's email (or
+ * lower-case name); each value is a short list of work words. Empty lists are dropped.
+ */
+export async function setLineDuties(id: string, lineId: string, duties: Record<string, string[]>): Promise<Invoice> {
+  const current = readStore()
+  const existing = current.find((invoice) => invoice.id === id)
+  if (!existing) throw new Error('That invoice is no longer saved.')
+  const clean: Record<string, string[]> = {}
+  for (const [key, list] of Object.entries(duties)) {
+    const words = list.map((word) => cleanText(word, 80)).filter(Boolean).slice(0, 12)
+    const name = cleanText(key, 254).toLowerCase()
+    if (name && words.length > 0) clean[name] = words
+  }
+  let found = false
+  const lines = existing.lines.map((line) => {
+    if (line.id !== lineId) return line
+    found = true
+    const copy: InvoiceLine = { ...line }
+    if (Object.keys(clean).length > 0) copy.duties = clean
+    else delete copy.duties
+    return copy
+  })
+  if (!found) throw new Error('That line is no longer on this invoice.')
+  const saved: Invoice = { ...existing, lines, updatedAt: nowIso() }
+  await writeStore(current.map((invoice) => (invoice.id === id ? saved : invoice)))
   return saved
 }
 
@@ -2031,6 +2285,8 @@ export interface CollectionInput {
    * works; the moment of saving is `at`, set here and never taken from the person.
    */
   collectedOn?: string
+  /** The handover box's tick, in its own words; empty when nothing was ticked. */
+  balanceNote?: string
   actor: { email: string; role: 'admin' | 'staff'; permissions?: Record<string, boolean> }
 }
 
@@ -2082,6 +2338,7 @@ export async function savePickupCollection(input: CollectionInput): Promise<{ de
     // PHASE 59, item 3: the day the person put in Date collected. `at` above stays the moment of
     // saving, so the collection carries both the day it happened and the day it was written down.
     collectedOn: cleanText(input.collectedOn ?? '', 10),
+    ...(input.balanceNote ? { balanceNote: cleanText(input.balanceNote, 60) } : {}),
   }
 
   const touched = new Set<string>()
