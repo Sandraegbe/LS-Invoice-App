@@ -36,6 +36,8 @@ import {
 } from '../data/invoices'
 import { writeAudit } from '../data/audit'
 import { runSync } from '../data/sync'
+import { recordPaymentOnSheet } from '../data/clientPayment'
+import { clientsPaymentsConfigured } from '../lib/env'
 
 /** The brief's four methods, in its own order. */
 const METHODS: { id: PaymentMethod; label: string }[] = [
@@ -211,8 +213,18 @@ export function ConfirmPaymentForm({ invoice, actor, onDone, onCancel }: Confirm
 
       const result = await afterPayment(before, after, actor, last, word)
       await runSync().catch(() => undefined)
+
+      // Money moved: bring the client's row on the business's Google Sheet up to date, matched by
+      // phone number. The payment is already saved, so a sheet that cannot be reached only adds a
+      // line to the notes; it never undoes the payment.
+      let sheetNote: string | null = null
+      if (clientsPaymentsConfigured()) {
+        const write = await recordPaymentOnSheet(after.orgId, after.clientId, after.clientName, after.clientPhone)
+        sheetNote = write.ok ? 'The Google Sheet is updated too.' : write.error
+      }
+
       setMismatch(null)
-      onDone(result.notes)
+      onDone(sheetNote ? [...result.notes, sheetNote] : result.notes)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'The payment could not be saved.')
     } finally {

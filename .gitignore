@@ -25,4 +25,6 @@ tsconfig.tsbuildinfo
 tmp-*.txt
 span
 tmp-peek.txt
+
+#strag logs
 debug.log
